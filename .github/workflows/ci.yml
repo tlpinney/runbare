@@ -59,3 +59,11 @@ jobs:
           sudo chmod 666 /dev/kvm
           chmod +x scripts/ci_kvm_e2e.sh
           ./scripts/ci_kvm_e2e.sh
+
+      - name: Run LIVE Hugging Face -> /dev/kvm bare-metal VM test (linux-amd64)
+        if: matrix.name == 'linux-amd64'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          chmod +x scripts/ci_hf_kvm_e2e.sh
+          ./scripts/ci_hf_kvm_e2e.sh hf://tlpinney/bared-smoke-test
