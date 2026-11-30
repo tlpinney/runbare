@@ -1,0 +1,432 @@
+use anyhow::{Context, Result, bail};
+use bare_store::Store;
+use clap::Subcommand;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(target_os = "macos")]
+const LAUNCHD_LABEL: &str = "dev.runbare.bared";
+#[cfg(target_os = "linux")]
+const SYSTEMD_UNIT: &str = "bared.service";
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceAction {
+    /// Install and start bared as a user background service (launchd on macOS, systemd on Linux)
+    Install {
+        /// OpenAI proxy listen address (empty to disable)
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        openai_listen: String,
+        /// Optional explicit path to the bared binary
+        #[arg(long)]
+        bared_bin: Option<PathBuf>,
+    },
+    /// Start the installed bared user service
+    Start,
+    /// Stop the running bared user service
+    Stop,
+    /// Restart the bared user service
+    Restart,
+    /// Show service installation & daemon status
+    Status,
+    /// Print recent bared daemon logs
+    Logs {
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Stop and remove the installed bared user service
+    Uninstall,
+}
+
+pub async fn handle(action: ServiceAction, sock: &Path) -> Result<()> {
+    match action {
+        ServiceAction::Install {
+            openai_listen,
+            bared_bin,
+        } => install(&openai_listen, bared_bin).await,
+        ServiceAction::Start => start(),
+        ServiceAction::Stop => stop(),
+        ServiceAction::Restart => restart(),
+        ServiceAction::Status => status(sock).await,
+        ServiceAction::Logs { lines } => logs(lines),
+        ServiceAction::Uninstall => uninstall(),
+    }
+}
+
+fn resolve_bared_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        if !p.exists() {
+            bail!("bared binary not found at {}", p.display());
+        }
+        return Ok(fs::canonicalize(&p).unwrap_or(p));
+    }
+    // 1. Sibling `bared` next to the running `bare` executable
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("bared");
+        if sibling.exists() {
+            return Ok(sibling);
+        }
+    }
+    // 2. ~/.local/bin/bared
+    if let Ok(home) = std::env::var("HOME") {
+        let local = PathBuf::from(home).join(".local").join("bin").join("bared");
+        if local.exists() {
+            return Ok(local);
+        }
+    }
+    // 3. PATH
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("bared");
+            if cand.exists() {
+                return Ok(cand);
+            }
+        }
+    }
+    bail!("could not locate `bared` binary; pass `--bared-bin <path>` or install it into ~/.local/bin")
+}
+
+fn home_dir() -> Result<PathBuf> {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .context("HOME environment variable is not set")
+}
+
+// ============================================================================
+// macOS launchd User Agent
+// ============================================================================
+#[cfg(target_os = "macos")]
+fn plist_path() -> Result<PathBuf> {
+    Ok(home_dir()?
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCHD_LABEL}.plist")))
+}
+
+#[cfg(target_os = "macos")]
+fn current_uid() -> Result<String> {
+    let out = Command::new("id").arg("-u").output()?;
+    if !out.status.success() {
+        bail!("failed to determine current UID via `id -u`");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<()> {
+    let bared = resolve_bared_bin(explicit_bin)?;
+    let data_dir = Store::default_root();
+    fs::create_dir_all(&data_dir)?;
+    let log_path = data_dir.join("bared.log");
+    let home = home_dir()?;
+    let plist = plist_path()?;
+    if let Some(parent) = plist.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let path_env = format!(
+        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        home.display()
+    );
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{bared}</string>
+        <string>--data-dir</string>
+        <string>{data_dir}</string>
+        <string>--openai-listen</string>
+        <string>{openai_listen}</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{path_env}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+        bared = bared.display(),
+        data_dir = data_dir.display(),
+        log = log_path.display(),
+    );
+    fs::write(&plist, xml)?;
+
+    let uid = current_uid()?;
+    let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let domain = format!("gui/{uid}");
+    let _ = Command::new("launchctl")
+        .args(["bootout", &target])
+        .status();
+
+    let status = Command::new("launchctl")
+        .args(["bootstrap", &domain, &plist.to_string_lossy()])
+        .status()?;
+    if !status.success() {
+        bail!("launchctl bootstrap failed for {}", plist.display());
+    }
+    let _ = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .status();
+
+    println!("installed & started launchd agent {LAUNCHD_LABEL}");
+    println!("  plist:  {}", plist.display());
+    println!("  binary: {}", bared.display());
+    println!("  logs:   {}", log_path.display());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn start() -> Result<()> {
+    let plist = plist_path()?;
+    if !plist.exists() {
+        bail!("service not installed; run `bare service install` first");
+    }
+    let uid = current_uid()?;
+    let domain = format!("gui/{uid}");
+    let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let _ = Command::new("launchctl")
+        .args(["bootstrap", &domain, &plist.to_string_lossy()])
+        .status();
+    let st = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .status()?;
+    if !st.success() {
+        bail!("failed to start {LAUNCHD_LABEL}");
+    }
+    println!("started {LAUNCHD_LABEL}");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stop() -> Result<()> {
+    let uid = current_uid()?;
+    let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let st = Command::new("launchctl")
+        .args(["bootout", &target])
+        .status()?;
+    if !st.success() {
+        println!("{LAUNCHD_LABEL} is not currently loaded");
+    } else {
+        println!("stopped {LAUNCHD_LABEL}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn restart() -> Result<()> {
+    let uid = current_uid()?;
+    let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let st = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .status()?;
+    if !st.success() {
+        return start();
+    }
+    println!("restarted {LAUNCHD_LABEL}");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn uninstall() -> Result<()> {
+    let _ = stop();
+    let plist = plist_path()?;
+    if plist.exists() {
+        fs::remove_file(&plist)?;
+        println!("removed {}", plist.display());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn logs(lines: usize) -> Result<()> {
+    let log_path = Store::default_root().join("bared.log");
+    if !log_path.exists() {
+        println!("no daemon log yet at {}", log_path.display());
+        return Ok(());
+    }
+    let content = fs::read_to_string(&log_path)?;
+    let all: Vec<&str> = content.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    for line in &all[start..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Linux systemd --user Service
+// ============================================================================
+#[cfg(target_os = "linux")]
+fn unit_path() -> Result<PathBuf> {
+    Ok(home_dir()?
+        .join(".config")
+        .join("systemd")
+        .join("user")
+        .join(SYSTEMD_UNIT))
+}
+
+#[cfg(target_os = "linux")]
+async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<()> {
+    let bared = resolve_bared_bin(explicit_bin)?;
+    let data_dir = Store::default_root();
+    fs::create_dir_all(&data_dir)?;
+    let unit = unit_path()?;
+    if let Some(parent) = unit.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let content = format!(
+        r#"[Unit]
+Description=bared — Bare-metal LLM micro-VM daemon (runbare.dev)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart={bared} --data-dir {data_dir} --openai-listen {openai_listen}
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+"#,
+        bared = bared.display(),
+        data_dir = data_dir.display(),
+    );
+    fs::write(&unit, content)?;
+
+    run_systemctl(&["daemon-reload"])?;
+    run_systemctl(&["enable", "--now", SYSTEMD_UNIT])?;
+
+    println!("installed & started systemd user service {SYSTEMD_UNIT}");
+    println!("  unit:   {}", unit.display());
+    println!("  binary: {}", bared.display());
+    println!("  tip:    run `loginctl enable-linger $USER` on headless servers");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn start() -> Result<()> {
+    run_systemctl(&["start", SYSTEMD_UNIT])?;
+    println!("started {SYSTEMD_UNIT}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn stop() -> Result<()> {
+    run_systemctl(&["stop", SYSTEMD_UNIT])?;
+    println!("stopped {SYSTEMD_UNIT}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn restart() -> Result<()> {
+    run_systemctl(&["restart", SYSTEMD_UNIT])?;
+    println!("restarted {SYSTEMD_UNIT}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn uninstall() -> Result<()> {
+    let _ = run_systemctl(&["disable", "--now", SYSTEMD_UNIT]);
+    let unit = unit_path()?;
+    if unit.exists() {
+        fs::remove_file(&unit)?;
+        println!("removed {}", unit.display());
+    }
+    let _ = run_systemctl(&["daemon-reload"]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn logs(lines: usize) -> Result<()> {
+    let st = Command::new("journalctl")
+        .args([
+            "--user",
+            "-u",
+            SYSTEMD_UNIT,
+            "-n",
+            &lines.to_string(),
+            "--no-pager",
+        ])
+        .status()?;
+    if !st.success() {
+        bail!("journalctl exited with status {st}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_systemctl(args: &[&str]) -> Result<()> {
+    let st = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .status()
+        .context("failed to invoke `systemctl --user`")?;
+    if !st.success() {
+        bail!("systemctl --user {} failed", args.join(" "));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Shared Status Check
+// ============================================================================
+async fn status(sock: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let p = plist_path()?;
+        println!(
+            "service_file: {} ({})",
+            p.display(),
+            if p.exists() { "installed" } else { "not installed" }
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let u = unit_path()?;
+        println!(
+            "service_file: {} ({})",
+            u.display(),
+            if u.exists() { "installed" } else { "not installed" }
+        );
+    }
+
+    match crate::uds_json::<(), bare_spec::HealthResponse>(
+        sock,
+        hyper::Method::GET,
+        "/v1/health",
+        None,
+    )
+    .await
+    {
+        Ok(h) => {
+            println!("daemon:       running (v{}, {})", h.version, h.platform);
+            println!("socket:       {}", sock.display());
+            if let Some(oai) = h.openai_listen {
+                println!("openai_proxy: http://{oai}");
+            }
+        }
+        Err(_) => {
+            println!("daemon:       stopped (socket {} unreachable)", sock.display());
+        }
+    }
+    Ok(())
+}

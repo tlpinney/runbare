@@ -1,3 +1,5 @@
+mod service;
+
 use anyhow::{Context, Result, bail};
 use bare_spec::{
     ErrorResponse, HealthResponse, ImageRecord, ImportRequest, LogsResponse, Platform, PullRequest,
@@ -138,6 +140,12 @@ enum Commands {
 
     /// Show logs for a VM instance
     Logs { id: String },
+
+    /// Manage bared as a background user service (launchd on macOS, systemd on Linux)
+    Service {
+        #[command(subcommand)]
+        action: service::ServiceAction,
+    },
 }
 
 #[tokio::main]
@@ -326,6 +334,9 @@ async fn main() -> Result<()> {
                 uds_json(&sock, Method::GET, &format!("/v1/vms/{id}/logs"), None::<&()>).await?;
             print!("{}", logs.logs);
         }
+        Commands::Service { action } => {
+            service::handle(action, &sock).await?;
+        }
     }
     Ok(())
 }
@@ -366,7 +377,7 @@ async fn uds_raw<B: Serialize>(
     Ok((status, bytes))
 }
 
-async fn uds_json<B: Serialize, T: DeserializeOwned>(
+pub(crate) async fn uds_json<B: Serialize, T: DeserializeOwned>(
     sock: &Path,
     method: Method,
     path: &str,
