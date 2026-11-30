@@ -1,4 +1,4 @@
-# bared & bare — Bare-Metal LLM Micro-VM Runtime (`runbare.dev`)
+# runbare — Bare-Metal LLM Micro-VM Runtime (`bare` & `bared`)
 
 A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)**.
 
