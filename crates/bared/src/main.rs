@@ -11,7 +11,8 @@ use axum::{
 };
 use bare_registry::RegistryClient;
 use bare_spec::{
-    ErrorResponse, HealthResponse, ImportRequest, LogsResponse, Platform, PullRequest, RunRequest,
+    ErrorResponse, HealthResponse, ImportRequest, LogsResponse, Platform, PullRequest, PushRequest,
+    RunRequest,
 };
 use bare_store::Store;
 use clap::Parser;
@@ -89,6 +90,7 @@ async fn main() -> Result<()> {
         .route("/v1/health", get(health))
         .route("/v1/images", get(list_images).delete(delete_image))
         .route("/v1/images/pull", post(pull_image))
+        .route("/v1/images/push", post(push_image))
         .route("/v1/images/import", post(import_image))
         .route("/v1/vms", get(list_vms))
         .route("/v1/vms/run", post(run_vm))
@@ -154,6 +156,13 @@ async fn list_images(State(s): State<AppState>) -> Response {
 async fn pull_image(State(s): State<AppState>, Json(req): Json<PullRequest>) -> Response {
     match s.registry.pull(&s.store, &req).await {
         Ok(rec) => Json(rec).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn push_image(State(s): State<AppState>, Json(req): Json<PushRequest>) -> Response {
+    match s.registry.push(&s.store, &req).await {
+        Ok(resp) => Json(resp).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }

@@ -1,0 +1,254 @@
+use anyhow::{Context, Result, bail};
+use bare_spec::{Descriptor, ImageIndex, PushResponse, annotations, media_types};
+use bare_store::Store;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use tracing::info;
+
+#[derive(Debug, Deserialize)]
+struct LfsBatchResponse {
+    #[serde(default)]
+    objects: Vec<LfsBatchObject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LfsBatchObject {
+    oid: String,
+    #[serde(default)]
+    actions: Option<LfsActions>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LfsActions {
+    #[serde(default)]
+    upload: Option<LfsAction>,
+    #[serde(default)]
+    verify: Option<LfsAction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LfsAction {
+    href: String,
+    #[serde(default)]
+    header: BTreeMap<String, String>,
+}
+
+/// Push one or more local images (e.g. `darwin/arm64` + `linux/amd64`) to a Hugging Face
+/// model repository using the HF LFS Batch API + NDJSON Commit API.
+///
+/// Produces a native multi-arch layout (`runbare-index.json`, `manifests/<os>-<arch>.json`,
+/// `blobs/<sha256-short>-<filename>`) that `bare pull hf://org/repo` consumes directly.
+pub async fn push_hf(
+    http: &Client,
+    store: &Store,
+    sources: &[String],
+    repo_id: &str,
+    revision: &str,
+) -> Result<PushResponse> {
+    let token = std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        .context("HF_TOKEN environment variable is required to push to Hugging Face")?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        bail!("HF_TOKEN is empty");
+    }
+
+    let mut lfs_objects: Vec<(String, String, u64, PathBuf)> = Vec::new(); // (repo_path, hex_oid, size, local_path)
+    let mut seen_oids: HashSet<String> = HashSet::new();
+    let mut json_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut index_manifests: Vec<Descriptor> = Vec::new();
+
+    for src_ref in sources {
+        let (_rec, mut manifest, config) = store.load_manifest_and_config(src_ref)?;
+        let plat_slug = format!("{}-{}", config.platform.os, config.platform.architecture);
+
+        // Config JSON file
+        let cfg_repo_path = format!("manifests/{plat_slug}-config.json");
+        let cfg_bytes = std::fs::read(store.blob_path(&manifest.config.digest)?)?;
+        manifest
+            .config
+            .annotations
+            .insert(annotations::FILENAME.into(), cfg_repo_path.clone());
+        json_files.push((cfg_repo_path, cfg_bytes));
+
+        // Layer binary blobs (uploaded via LFS)
+        for layer in &mut manifest.layers {
+            let hex_oid = layer
+                .digest
+                .strip_prefix("sha256:")
+                .context("expected sha256 layer digest")?
+                .to_string();
+            let orig_name = layer
+                .filename()
+                .unwrap_or("blob.bin")
+                .rsplit('/')
+                .next()
+                .unwrap_or("blob.bin")
+                .to_string();
+            let repo_path = format!("blobs/{}-{}", &hex_oid[..12], orig_name);
+            layer
+                .annotations
+                .insert(annotations::FILENAME.into(), repo_path.clone());
+
+            if seen_oids.insert(format!("{repo_path}:{hex_oid}")) {
+                let local_path = store.blob_path(&layer.digest)?;
+                lfs_objects.push((repo_path, hex_oid, layer.size, local_path));
+            }
+        }
+
+        // Per-platform manifest JSON
+        let manifest_repo_path = format!("manifests/{plat_slug}.json");
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        let manifest_digest = sha256_prefixed(&manifest_bytes);
+        let mut idx_ann = BTreeMap::new();
+        idx_ann.insert(annotations::FILENAME.into(), manifest_repo_path.clone());
+        index_manifests.push(Descriptor {
+            media_type: media_types::OCI_IMAGE_MANIFEST.into(),
+            digest: manifest_digest,
+            size: manifest_bytes.len() as u64,
+            platform: Some(config.platform.clone()),
+            annotations: idx_ann,
+        });
+        json_files.push((manifest_repo_path, manifest_bytes));
+    }
+
+    // Build multi-arch `runbare-index.json`
+    let index = ImageIndex {
+        schema_version: 2,
+        media_type: media_types::OCI_IMAGE_INDEX.into(),
+        manifests: index_manifests,
+        annotations: BTreeMap::new(),
+    };
+    let index_bytes = serde_json::to_vec_pretty(&index)?;
+    let index_digest = sha256_prefixed(&index_bytes);
+    json_files.push(("runbare-index.json".into(), index_bytes));
+
+    // Step 1: Upload binary blobs via HF Git-LFS Batch API
+    let mut blobs_uploaded = 0usize;
+    if !lfs_objects.is_empty() {
+        let batch_url = format!("https://huggingface.co/{repo_id}.git/info/lfs/objects/batch");
+        let req_objects: Vec<_> = lfs_objects
+            .iter()
+            .map(|(_, oid, size, _)| json!({ "oid": oid, "size": size }))
+            .collect();
+        let batch_resp: LfsBatchResponse = http
+            .post(&batch_url)
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.git-lfs+json")
+            .header("Content-Type", "application/vnd.git-lfs+json")
+            .json(&json!({
+                "operation": "upload",
+                "transfers": ["basic"],
+                "objects": req_objects,
+            }))
+            .send()
+            .await?
+            .error_for_status()
+            .context("HF LFS batch request failed")?
+            .json()
+            .await?;
+
+        for obj in batch_resp.objects {
+            if let Some(actions) = obj.actions
+                && let Some(upload) = actions.upload
+            {
+                let (_, _, size, local_path) = lfs_objects
+                    .iter()
+                    .find(|(_, oid, _, _)| oid == &obj.oid)
+                    .context("LFS response returned unknown oid")?;
+                info!(oid = %obj.oid, size, "uploading LFS blob to Hugging Face");
+                let file = tokio::fs::File::open(local_path).await?;
+                let mut put_req = http
+                    .put(&upload.href)
+                    .body(reqwest::Body::from(file));
+                for (k, v) in &upload.header {
+                    put_req = put_req.header(k, v);
+                }
+                put_req
+                    .send()
+                    .await?
+                    .error_for_status()
+                    .context("LFS blob PUT failed")?;
+                blobs_uploaded += 1;
+
+                if let Some(verify) = actions.verify {
+                    let mut vreq = http.post(&verify.href).json(&json!({
+                        "oid": obj.oid,
+                        "size": size,
+                    }));
+                    for (k, v) in &verify.header {
+                        vreq = vreq.header(k, v);
+                    }
+                    vreq.send().await?.error_for_status()?;
+                }
+            }
+        }
+    }
+
+    // Step 2: Commit all JSON files + LFS pointers atomically via NDJSON Commit API
+    let mut ndjson = String::new();
+    ndjson.push_str(&serde_json::to_string(&json!({
+        "key": "header",
+        "value": { "summary": format!("Push {} runbare platform manifest(s) via bared", sources.len()) }
+    }))?);
+    ndjson.push('\n');
+
+    for (path, bytes) in &json_files {
+        ndjson.push_str(&serde_json::to_string(&json!({
+            "key": "file",
+            "value": {
+                "path": path,
+                "encoding": "base64",
+                "content": B64.encode(bytes),
+            }
+        }))?);
+        ndjson.push('\n');
+    }
+
+    for (path, oid, size, _) in &lfs_objects {
+        ndjson.push_str(&serde_json::to_string(&json!({
+            "key": "lfsFile",
+            "value": {
+                "path": path,
+                "algo": "sha256",
+                "oid": oid,
+                "size": size,
+            }
+        }))?);
+        ndjson.push('\n');
+    }
+
+    let commit_url = format!("https://huggingface.co/api/models/{repo_id}/commit/{revision}");
+    info!(%repo_id, %revision, "committing runbare manifests to Hugging Face");
+    let resp = http
+        .post(&commit_url)
+        .bearer_auth(&token)
+        .header("Content-Type", "application/x-ndjson")
+        .body(ndjson)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("Hugging Face commit API returned HTTP {status}: {body}");
+    }
+
+    Ok(PushResponse {
+        destination: format!("hf://{repo_id}"),
+        digest: index_digest,
+        manifests_pushed: sources.len(),
+        blobs_uploaded,
+    })
+}
+
+fn sha256_prefixed(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    format!("sha256:{}", hex::encode(h.finalize()))
+}

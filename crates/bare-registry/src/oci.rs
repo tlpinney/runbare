@@ -30,7 +30,8 @@ pub async fn pull_oci(
         media_types::OCI_IMAGE_INDEX,
         media_types::OCI_IMAGE_MANIFEST
     );
-    let manifest_url = format!("https://{registry}/v2/{repository}/manifests/{reference}");
+    let scheme = crate::oci_scheme(registry);
+    let manifest_url = format!("{scheme}://{registry}/v2/{repository}/manifests/{reference}");
     info!(%registry, %repository, %reference, "fetching OCI manifest");
 
     let (token, resp) = get_with_bearer(http, &manifest_url, Some(&accept), None).await?;
@@ -61,7 +62,7 @@ pub async fn pull_oci(
             "resolved platform manifest from OCI index"
         );
         let plat_url = format!(
-            "https://{registry}/v2/{repository}/manifests/{}",
+            "{scheme}://{registry}/v2/{repository}/manifests/{}",
             selected.digest
         );
         let (_, plat_resp) =
@@ -75,7 +76,7 @@ pub async fn pull_oci(
     // Fetch config blob
     if !store.has_blob(&manifest.config.digest) {
         let cfg_url = format!(
-            "https://{registry}/v2/{repository}/blobs/{}",
+            "{scheme}://{registry}/v2/{repository}/blobs/{}",
             manifest.config.digest
         );
         let (_, resp) = get_with_bearer(http, &cfg_url, None, token.as_deref()).await?;
@@ -87,7 +88,7 @@ pub async fn pull_oci(
         if store.has_blob(&layer.digest) {
             continue;
         }
-        let blob_url = format!("https://{registry}/v2/{repository}/blobs/{}", layer.digest);
+        let blob_url = format!("{scheme}://{registry}/v2/{repository}/blobs/{}", layer.digest);
         info!(digest = %layer.digest, size = layer.size, "downloading OCI layer blob");
         let (_, resp) = get_with_bearer(http, &blob_url, None, token.as_deref()).await?;
         stream_response_to_cas(resp, store, Some(&layer.digest)).await?;

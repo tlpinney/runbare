@@ -1,8 +1,10 @@
 pub mod hf;
+pub mod hf_push;
 pub mod oci;
+pub mod oci_push;
 
 use anyhow::{Result, bail};
-use bare_spec::{ImageRecord, ImageRef, Platform, PullRequest};
+use bare_spec::{ImageRecord, ImageRef, Platform, PullRequest, PushRequest, PushResponse};
 use bare_store::Store;
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -10,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
 
-/// Unified image puller dispatching across `hf://` and `oci://` registries.
+/// Unified image puller/pusher dispatching across `hf://` and `oci://` registries.
 pub struct RegistryClient {
     http: Client,
 }
@@ -66,9 +68,55 @@ impl RegistryClient {
                 .await
             }
             ImageRef::Local { .. } => {
-                bail!("cannot pull local reference '{}'; use `bare import` instead", req.reference)
+                bail!(
+                    "cannot pull local reference '{}'; use `bare import` instead",
+                    req.reference
+                )
             }
         }
+    }
+
+    pub async fn push(&self, store: &Store, req: &PushRequest) -> Result<PushResponse> {
+        if req.sources.is_empty() {
+            bail!("push requires at least one source image reference");
+        }
+        let dest = ImageRef::parse(&req.destination)?;
+        match dest {
+            ImageRef::Hf {
+                ref repo_id,
+                ref revision,
+                ..
+            } => hf_push::push_hf(&self.http, store, &req.sources, repo_id, revision).await,
+            ImageRef::Oci {
+                ref registry,
+                ref repository,
+                ref reference,
+            } => {
+                oci_push::push_oci(
+                    &self.http,
+                    store,
+                    &req.sources,
+                    registry,
+                    repository,
+                    reference,
+                )
+                .await
+            }
+            ImageRef::Local { .. } => {
+                bail!(
+                    "cannot push to local reference '{}'; use hf://org/repo or oci://registry/repo:tag",
+                    req.destination
+                )
+            }
+        }
+    }
+}
+
+pub(crate) fn oci_scheme(registry: &str) -> &'static str {
+    if registry.starts_with("127.0.0.1") || registry.starts_with("localhost") {
+        "http"
+    } else {
+        "https"
     }
 }
 

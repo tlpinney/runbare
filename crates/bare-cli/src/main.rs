@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use bare_spec::{
     ErrorResponse, HealthResponse, ImageRecord, ImportRequest, LogsResponse, Platform, PullRequest,
-    RunRequest, VmConfig, VmInstance,
+    PushRequest, PushResponse, RunRequest, VmConfig, VmInstance,
 };
 use bare_store::Store;
 use bytes::Bytes;
@@ -43,6 +43,16 @@ enum Commands {
         /// Optional model architecture override (e.g. qwen3, llama2)
         #[arg(long)]
         arch: Option<String>,
+    },
+
+    /// Push one or more local images (e.g. per-architecture) to Hugging Face (hf://...) or OCI (oci://...)
+    Push {
+        /// Destination reference, e.g. hf://user/qwen3-bare or oci://ghcr.io/user/qwen3-bare:v1
+        #[arg(long = "to")]
+        destination: String,
+        /// Local image reference(s) to push (multiple sources create a multi-arch OCI Image Index)
+        #[arg(required = true)]
+        sources: Vec<String>,
     },
 
     /// Import local kernel + weights (e.g. from custom-kernel/build) as a runnable image
@@ -165,6 +175,21 @@ async fn main() -> Result<()> {
                 rec.platform,
                 rec.quant,
                 human_bytes(rec.total_size)
+            );
+        }
+        Commands::Push {
+            destination,
+            sources,
+        } => {
+            let req = PushRequest {
+                sources,
+                destination,
+            };
+            let resp: PushResponse =
+                uds_json(&sock, Method::POST, "/v1/images/push", Some(&req)).await?;
+            println!(
+                "pushed {} ({} manifest(s), {} blob(s) uploaded, digest {})",
+                resp.destination, resp.manifests_pushed, resp.blobs_uploaded, resp.digest
             );
         }
         Commands::Import {

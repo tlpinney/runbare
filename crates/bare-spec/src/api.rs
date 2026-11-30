@@ -28,6 +28,24 @@ pub struct PullRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PushRequest {
+    /// One or more local image references (e.g. one per architecture) to publish.
+    pub sources: Vec<String>,
+    /// Destination reference: `hf://org/repo[@rev]` or `oci://registry/repo:tag`.
+    pub destination: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushResponse {
+    pub destination: String,
+    pub digest: String,
+    pub manifests_pushed: usize,
+    pub blobs_uploaded: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportRequest {
     pub reference: String,
     pub kernel_path: Option<PathBuf>,
