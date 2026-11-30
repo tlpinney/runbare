@@ -147,7 +147,7 @@ fn run_kvm_guest(kernel: &[u8], weights: &[u8]) -> Result<String> {
             .context("KVM_SET_USER_MEMORY_REGION failed")?;
     }
 
-    let vcpu = vm.create_vcpu(0).context("KVM_CREATE_VCPU failed")?;
+    let mut vcpu = vm.create_vcpu(0).context("KVM_CREATE_VCPU failed")?;
 
     // Configure flat real-mode segments (CS=0, DS=0, ES=0, SS=0)
     let mut sregs = vcpu.get_sregs().context("KVM_GET_SREGS failed")?;
