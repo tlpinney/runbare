@@ -1,0 +1,116 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+    pub platform: crate::Platform,
+    pub data_dir: PathBuf,
+    pub openai_listen: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequest {
+    pub reference: String,
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Optional local kernel binary to attach when pulling a raw GGUF from HF.
+    #[serde(default)]
+    pub kernel_path: Option<PathBuf>,
+    /// Optional model architecture override (e.g. "qwen3", "llama2").
+    #[serde(default)]
+    pub model_arch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRequest {
+    pub reference: String,
+    pub kernel_path: Option<PathBuf>,
+    pub weights_path: PathBuf,
+    #[serde(default)]
+    pub speculator_path: Option<PathBuf>,
+    #[serde(default)]
+    pub tokenizer_path: Option<PathBuf>,
+    #[serde(default)]
+    pub config: crate::VmConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageRecord {
+    pub reference: String,
+    pub manifest_digest: String,
+    pub platform: crate::Platform,
+    pub model_arch: String,
+    pub quant: String,
+    pub total_size: u64,
+    pub has_kernel: bool,
+    pub has_speculator: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRequest {
+    pub reference: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Override shim binary path (e.g. `/Users/user/code/custom-kernel/build/qwen3-turbo-vm`).
+    #[serde(default)]
+    pub shim_path: Option<PathBuf>,
+    /// Explicit port to bind for the shim's OpenAI server (0 = auto-assign).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Optional overrides for VM config.
+    #[serde(default)]
+    pub ctx_len: Option<u32>,
+    #[serde(default)]
+    pub use_q4: Option<bool>,
+    #[serde(default)]
+    pub use_eagle: Option<bool>,
+    #[serde(default)]
+    pub kv_q8: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VmStatus {
+    Starting,
+    Running,
+    Stopped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmInstance {
+    pub id: String,
+    pub name: Option<String>,
+    pub image_ref: String,
+    pub platform: crate::Platform,
+    pub status: VmStatus,
+    pub pid: Option<u32>,
+    pub endpoint: String,
+    pub shim_path: PathBuf,
+    pub bundle_dir: PathBuf,
+    pub log_path: PathBuf,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogsResponse {
+    pub id: String,
+    pub logs: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorResponse {
+    pub error: String,
+}

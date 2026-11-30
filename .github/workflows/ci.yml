@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            expected_platform: linux/amd64/kvm
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            expected_platform: linux/arm64/kvm
+          - name: macos-arm64
+            os: macos-15
+            expected_platform: darwin/arm64/hvf-metal
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Build workspace
+        run: cargo build --workspace
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Run E2E daemon + CLI + scale-to-zero VM shim test
+        run: |
+          chmod +x scripts/ci_e2e.sh
+          ./scripts/ci_e2e.sh
+          ./target/debug/bare --help >/dev/null

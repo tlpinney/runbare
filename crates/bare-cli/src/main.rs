@@ -1,0 +1,402 @@
+use anyhow::{Context, Result, bail};
+use bare_spec::{
+    ErrorResponse, HealthResponse, ImageRecord, ImportRequest, LogsResponse, Platform, PullRequest,
+    RunRequest, VmConfig, VmInstance,
+};
+use bare_store::Store;
+use bytes::Bytes;
+use clap::{Parser, Subcommand};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
+use tokio::net::UnixStream;
+
+#[derive(Debug, Parser)]
+#[command(name = "bare", about = "CLI for bared — bare-metal LLM micro-VMs (runbare.dev)")]
+struct Cli {
+    /// Path to bared Unix socket (default: ~/.bared/bared.sock)
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Show bared daemon status and platform info
+    Info,
+
+    /// Pull a bare-metal VM image from Hugging Face (hf://...) or an OCI registry (oci://...)
+    Pull {
+        /// Image reference, e.g. hf://Qwen/Qwen3-4B-GGUF:Q8_0 or oci://ghcr.io/runbare/qwen3:q4m3
+        reference: String,
+        /// Target platform override (e.g. darwin/arm64, linux/amd64)
+        #[arg(long)]
+        platform: Option<String>,
+        /// Optional local bare-metal kernel binary to attach when pulling a raw GGUF
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        /// Optional model architecture override (e.g. qwen3, llama2)
+        #[arg(long)]
+        arch: Option<String>,
+    },
+
+    /// Import local kernel + weights (e.g. from custom-kernel/build) as a runnable image
+    Import {
+        /// Local image tag, e.g. local/qwen3-4b:q4m3-eagle
+        reference: String,
+        /// Path to model weights (.gguf, .bin, or pre-packed cache)
+        #[arg(long)]
+        weights: PathBuf,
+        /// Path to bare-metal kernel binary (e.g. build/qwen3.bin)
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        /// Path to optional EAGLE-3 draft speculator cache
+        #[arg(long)]
+        speculator: Option<PathBuf>,
+        /// Path to optional standalone tokenizer binary
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// Model architecture (qwen3, llama2, ...)
+        #[arg(long, default_value = "qwen3")]
+        arch: String,
+        /// Quantization/layout (q4m3, q8m3, q8_0, fp32)
+        #[arg(long, default_value = "q8m3")]
+        quant: String,
+        /// Context window length
+        #[arg(long, default_value_t = 16384)]
+        ctx: u32,
+        /// Enable 8-bit KV cache quantization
+        #[arg(long)]
+        kv_q8: bool,
+        /// Enable EAGLE-3 speculative decoding
+        #[arg(long)]
+        eagle: bool,
+        /// Target platform override (defaults to current host)
+        #[arg(long)]
+        platform: Option<String>,
+    },
+
+    /// List locally stored VM images
+    Images,
+
+    /// Remove an image from local metadata
+    Rmi { reference: String },
+
+    /// Run a bare-metal LLM micro-VM from an image
+    Run {
+        /// Image reference
+        reference: String,
+        /// Optional friendly instance name
+        #[arg(long)]
+        name: Option<String>,
+        /// Override shim binary path (e.g. ~/code/custom-kernel/build/qwen3-turbo-vm)
+        #[arg(long)]
+        shim: Option<PathBuf>,
+        /// Explicit local port to bind (default: auto-assigned)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Context length override
+        #[arg(long)]
+        ctx: Option<u32>,
+        /// Force Q4M3 quantization
+        #[arg(long)]
+        q4: bool,
+        /// Enable EAGLE-3 speculator
+        #[arg(long)]
+        eagle: bool,
+        /// Enable 8-bit KV cache
+        #[arg(long)]
+        kv_q8: bool,
+    },
+
+    /// List running and stopped VM instances
+    Ps,
+
+    /// Stop a running VM instance
+    Stop { id: String },
+
+    /// Remove a VM instance and its bundle directory
+    Rm { id: String },
+
+    /// Show logs for a VM instance
+    Logs { id: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let sock = cli
+        .socket
+        .unwrap_or_else(|| Store::default_root().join("bared.sock"));
+
+    match cli.command {
+        Commands::Info => {
+            let h: HealthResponse = uds_json(&sock, Method::GET, "/v1/health", None::<&()>).await?;
+            println!("status:       {}", h.status);
+            println!("version:      {}", h.version);
+            println!("platform:     {}", h.platform);
+            println!("data_dir:     {}", h.data_dir.display());
+            if let Some(oai) = h.openai_listen {
+                println!("openai_proxy: http://{oai}");
+            }
+        }
+        Commands::Pull {
+            reference,
+            platform,
+            kernel,
+            arch,
+        } => {
+            let req = PullRequest {
+                reference,
+                platform,
+                kernel_path: kernel.map(canonicalize_or_keep),
+                model_arch: arch,
+            };
+            let rec: ImageRecord =
+                uds_json(&sock, Method::POST, "/v1/images/pull", Some(&req)).await?;
+            println!(
+                "pulled {} ({}, {}, {})",
+                rec.reference,
+                rec.platform,
+                rec.quant,
+                human_bytes(rec.total_size)
+            );
+        }
+        Commands::Import {
+            reference,
+            weights,
+            kernel,
+            speculator,
+            tokenizer,
+            arch,
+            quant,
+            ctx,
+            kv_q8,
+            eagle,
+            platform,
+        } => {
+            let plat = match platform {
+                Some(p) => Platform::parse(&p)?,
+                None => Platform::current(),
+            };
+            let config = VmConfig {
+                platform: plat,
+                model_arch: arch,
+                quant,
+                ctx_len: ctx,
+                kv_q8,
+                use_eagle: eagle || speculator.is_some(),
+                ..VmConfig::default()
+            };
+            let req = ImportRequest {
+                reference,
+                kernel_path: kernel.map(canonicalize_or_keep),
+                weights_path: canonicalize_or_keep(weights),
+                speculator_path: speculator.map(canonicalize_or_keep),
+                tokenizer_path: tokenizer.map(canonicalize_or_keep),
+                config,
+            };
+            let rec: ImageRecord =
+                uds_json(&sock, Method::POST, "/v1/images/import", Some(&req)).await?;
+            println!(
+                "imported {} ({}, {}, {})",
+                rec.reference,
+                rec.platform,
+                rec.quant,
+                human_bytes(rec.total_size)
+            );
+        }
+        Commands::Images => {
+            let list: Vec<ImageRecord> =
+                uds_json(&sock, Method::GET, "/v1/images", None::<&()>).await?;
+            println!(
+                "{:<44} {:<22} {:<8} {:<10} {:<8}",
+                "REFERENCE", "PLATFORM", "QUANT", "SIZE", "KERNEL"
+            );
+            for img in list {
+                println!(
+                    "{:<44} {:<22} {:<8} {:<10} {:<8}",
+                    img.reference,
+                    img.platform.to_string(),
+                    img.quant,
+                    human_bytes(img.total_size),
+                    if img.has_kernel { "yes" } else { "no" }
+                );
+            }
+        }
+        Commands::Rmi { reference } => {
+            let path = format!("/v1/images?ref={}", url_encode(&reference));
+            uds_empty(&sock, Method::DELETE, &path).await?;
+            println!("removed {reference}");
+        }
+        Commands::Run {
+            reference,
+            name,
+            shim,
+            port,
+            ctx,
+            q4,
+            eagle,
+            kv_q8,
+        } => {
+            let req = RunRequest {
+                reference,
+                name,
+                shim_path: shim.map(canonicalize_or_keep),
+                port,
+                ctx_len: ctx,
+                use_q4: q4.then_some(true),
+                use_eagle: eagle.then_some(true),
+                kv_q8: kv_q8.then_some(true),
+            };
+            let vm: VmInstance = uds_json(&sock, Method::POST, "/v1/vms/run", Some(&req)).await?;
+            println!("started VM {}", vm.id);
+            println!("  image:    {}", vm.image_ref);
+            println!("  endpoint: {}", vm.endpoint);
+            if let Some(pid) = vm.pid {
+                println!("  pid:      {pid}");
+            }
+            println!("  logs:     {}", vm.log_path.display());
+        }
+        Commands::Ps => {
+            let vms: Vec<VmInstance> =
+                uds_json(&sock, Method::GET, "/v1/vms", None::<&()>).await?;
+            println!(
+                "{:<14} {:<10} {:<8} {:<24} {}",
+                "ID", "STATUS", "PID", "ENDPOINT", "IMAGE"
+            );
+            for vm in vms {
+                let pid = vm.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+                println!(
+                    "{:<14} {:<10} {:<8} {:<24} {}",
+                    vm.id,
+                    format!("{:?}", vm.status).to_lowercase(),
+                    pid,
+                    vm.endpoint,
+                    vm.image_ref
+                );
+            }
+        }
+        Commands::Stop { id } => {
+            let vm: VmInstance =
+                uds_json(&sock, Method::POST, &format!("/v1/vms/{id}/stop"), None::<&()>).await?;
+            println!("stopped {}", vm.id);
+        }
+        Commands::Rm { id } => {
+            uds_empty(&sock, Method::DELETE, &format!("/v1/vms/{id}")).await?;
+            println!("removed {id}");
+        }
+        Commands::Logs { id } => {
+            let logs: LogsResponse =
+                uds_json(&sock, Method::GET, &format!("/v1/vms/{id}/logs"), None::<&()>).await?;
+            print!("{}", logs.logs);
+        }
+    }
+    Ok(())
+}
+
+async fn uds_raw<B: Serialize>(
+    sock: &Path,
+    method: Method,
+    path: &str,
+    body: Option<&B>,
+) -> Result<(StatusCode, Bytes)> {
+    let stream = UnixStream::connect(sock).await.with_context(|| {
+        format!(
+            "could not connect to bared at {} (is `bared` running?)",
+            sock.display()
+        )
+    })?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let payload = match body {
+        Some(b) => Bytes::from(serde_json::to_vec(b)?),
+        None => Bytes::new(),
+    };
+
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Full::new(payload))?;
+
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    Ok((status, bytes))
+}
+
+async fn uds_json<B: Serialize, T: DeserializeOwned>(
+    sock: &Path,
+    method: Method,
+    path: &str,
+    body: Option<&B>,
+) -> Result<T> {
+    let (status, bytes) = uds_raw(sock, method, path, body).await?;
+    if !status.is_success() {
+        if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes) {
+            bail!("bared error ({status}): {}", err.error);
+        }
+        bail!(
+            "bared error ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn uds_empty(sock: &Path, method: Method, path: &str) -> Result<()> {
+    let (status, bytes) = uds_raw(sock, method, path, None::<&()>).await?;
+    if !status.is_success() {
+        if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes) {
+            bail!("bared error ({status}): {}", err.error);
+        }
+        bail!(
+            "bared error ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    Ok(())
+}
+
+fn canonicalize_or_keep(p: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut val = n as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{n} B")
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
