@@ -1,0 +1,24 @@
+[package]
+name = "bare-shim-kvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bare-shim-kvm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bare-spec.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kvm-bindings = { version = "0.10", features = ["fam-wrappers"] }
+kvm-ioctls = "0.19"
+libc = "0.2"

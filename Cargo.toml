@@ -6,6 +6,7 @@ members = [
     "crates/bare-registry",
     "crates/bared",
     "crates/bare-cli",
+    "crates/bare-shim-kvm",
 ]
 
 [workspace.package]

@@ -52,3 +52,10 @@ jobs:
           chmod +x scripts/ci_e2e.sh
           ./scripts/ci_e2e.sh
           ./target/debug/bare --help >/dev/null
+
+      - name: Run LIVE hardware /dev/kvm bare-metal VM test (linux-amd64)
+        if: matrix.name == 'linux-amd64'
+        run: |
+          sudo chmod 666 /dev/kvm
+          chmod +x scripts/ci_kvm_e2e.sh
+          ./scripts/ci_kvm_e2e.sh
