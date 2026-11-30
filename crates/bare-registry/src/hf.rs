@@ -29,11 +29,32 @@ struct HfLfsInfo {
     size: u64,
 }
 
-fn hf_auth_header(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+pub(crate) fn resolve_hf_token() -> Option<String> {
     if let Ok(token) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
-        && !token.trim().is_empty()
     {
-        return req.bearer_auth(token.trim());
+        let t = token.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("huggingface")
+            .join("token");
+        if let Ok(contents) = std::fs::read_to_string(p) {
+            let t = contents.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn hf_auth_header(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if let Some(token) = resolve_hf_token() {
+        return req.bearer_auth(token);
     }
     req
 }

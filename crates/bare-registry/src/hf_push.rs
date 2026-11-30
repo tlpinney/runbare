@@ -51,13 +51,11 @@ pub async fn push_hf(
     repo_id: &str,
     revision: &str,
 ) -> Result<PushResponse> {
-    let token = std::env::var("HF_TOKEN")
-        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
-        .context("HF_TOKEN environment variable is required to push to Hugging Face")?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        bail!("HF_TOKEN is empty");
-    }
+    let token = crate::hf::resolve_hf_token().context(
+        "Hugging Face token required (set HF_TOKEN or login to ~/.cache/huggingface/token)",
+    )?;
+
+    ensure_hf_repo(http, &token, repo_id).await?;
 
     let mut lfs_objects: Vec<(String, String, u64, PathBuf)> = Vec::new(); // (repo_path, hex_oid, size, local_path)
     let mut seen_oids: HashSet<String> = HashSet::new();
@@ -166,15 +164,17 @@ pub async fn push_hf(
                 let file = tokio::fs::File::open(local_path).await?;
                 let mut put_req = http
                     .put(&upload.href)
+                    .header("Content-Length", *size)
                     .body(reqwest::Body::from(file));
                 for (k, v) in &upload.header {
                     put_req = put_req.header(k, v);
                 }
-                put_req
-                    .send()
-                    .await?
-                    .error_for_status()
-                    .context("LFS blob PUT failed")?;
+                let put_resp = put_req.send().await?;
+                if !put_resp.status().is_success() {
+                    let st = put_resp.status();
+                    let body = put_resp.text().await.unwrap_or_default();
+                    bail!("LFS blob PUT failed (HTTP {st}): {body}");
+                }
                 blobs_uploaded += 1;
 
                 if let Some(verify) = actions.verify {
@@ -251,4 +251,55 @@ fn sha256_prefixed(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+async fn ensure_hf_repo(http: &Client, token: &str, repo_id: &str) -> Result<()> {
+    let check_url = format!("https://huggingface.co/api/models/{repo_id}");
+    let resp = http.get(&check_url).bearer_auth(token).send().await?;
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    if resp.status() != reqwest::StatusCode::NOT_FOUND {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("failed to check Hugging Face repo {repo_id} (HTTP {st}): {body}");
+    }
+
+    let (org, name) = repo_id
+        .split_once('/')
+        .context("expected org/repo format for Hugging Face repo")?;
+    info!(%repo_id, "creating private Hugging Face model repository");
+    let create_resp = http
+        .post("https://huggingface.co/api/repos/create")
+        .bearer_auth(token)
+        .json(&json!({
+            "type": "model",
+            "name": name,
+            "organization": org,
+            "private": true,
+        }))
+        .send()
+        .await?;
+    if create_resp.status().is_success()
+        || create_resp.status() == reqwest::StatusCode::CONFLICT
+    {
+        return Ok(());
+    }
+    // Fallback without organization (when pushing to user's own namespace)
+    let retry = http
+        .post("https://huggingface.co/api/repos/create")
+        .bearer_auth(token)
+        .json(&json!({
+            "type": "model",
+            "name": name,
+            "private": true,
+        }))
+        .send()
+        .await?;
+    if !retry.status().is_success() && retry.status() != reqwest::StatusCode::CONFLICT {
+        let st = retry.status();
+        let body = retry.text().await.unwrap_or_default();
+        bail!("failed to create Hugging Face repo {repo_id} (HTTP {st}): {body}");
+    }
+    Ok(())
 }
