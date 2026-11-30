@@ -51,6 +51,7 @@ pub async fn push_hf(
     repo_id: &str,
     revision: &str,
     merge: bool,
+    readme_override: Option<&str>,
 ) -> Result<PushResponse> {
     let token = crate::hf::resolve_hf_token().context(
         "Hugging Face token required (set HF_TOKEN or login to ~/.cache/huggingface/token)",
@@ -137,6 +138,13 @@ pub async fn push_hf(
     let index_bytes = serde_json::to_vec_pretty(&index)?;
     let index_digest = sha256_prefixed(&index_bytes);
     json_files.push(("runbare-index.json".into(), index_bytes));
+
+    // Attach custom or auto-generated Hugging Face Model Card (`README.md`)
+    let readme_md = match readme_override {
+        Some(custom) => custom.to_string(),
+        None => generate_model_card(repo_id, &index),
+    };
+    json_files.push(("README.md".into(), readme_md.into_bytes()));
 
     // Step 1: Upload binary blobs via HF Git-LFS Batch API
     let mut blobs_uploaded = 0usize;
@@ -262,6 +270,52 @@ fn sha256_prefixed(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+fn generate_model_card(repo_id: &str, index: &ImageIndex) -> String {
+    let mut rows = String::new();
+    for m in &index.manifests {
+        let plat = m
+            .platform
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "unknown".into());
+        let file = m.filename().unwrap_or("manifest.json");
+        rows.push_str(&format!("| `{plat}` | `{file}` | `{}` |\n", m.digest));
+    }
+
+    format!(
+        r#"---
+library_name: runbare
+tags:
+  - runbare
+  - bare-metal
+  - llm-microvm
+  - apple-silicon
+  - kvm
+---
+
+# {repo_id}
+
+Bare-metal LLM micro-VM image packaged for [**runbare**](https://runbare.dev) (`bare` / `bared`).
+
+## Quickstart
+
+```bash
+# Pull the manifest matching your machine automatically
+bare pull hf://{repo_id}
+
+# Run (or send an OpenAI request to http://127.0.0.1:8080/v1/chat/completions)
+bare run hf://{repo_id}
+```
+
+## Included Platforms
+
+| Platform | Manifest | Digest |
+| :--- | :--- | :--- |
+{rows}
+"#
+    )
 }
 
 async fn fetch_existing_hf_index(

@@ -94,6 +94,7 @@ impl RegistryClient {
                     repo_id,
                     revision,
                     req.merge,
+                    req.readme.as_deref(),
                 )
                 .await
             }

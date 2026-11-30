@@ -37,6 +37,10 @@ pub struct PushRequest {
     /// pushed platforms into it instead of overwriting other architectures.
     #[serde(default)]
     pub merge: bool,
+    /// Optional Markdown model card content to commit as `README.md` on Hugging Face.
+    /// If omitted on HF push, a default model card is generated automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

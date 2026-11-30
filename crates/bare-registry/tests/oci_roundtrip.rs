@@ -176,6 +176,7 @@ async fn multi_arch_oci_push_and_pull_roundtrip() {
                 sources: vec!["local/qwen3:darwin".into()],
                 destination: dest.clone(),
                 merge: true,
+                readme: None,
             },
         )
         .await
@@ -190,6 +191,7 @@ async fn multi_arch_oci_push_and_pull_roundtrip() {
                 sources: vec!["local/qwen3:linux".into()],
                 destination: dest.clone(),
                 merge: true,
+                readme: None,
             },
         )
         .await

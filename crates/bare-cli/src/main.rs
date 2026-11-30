@@ -55,6 +55,9 @@ enum Commands {
         /// Merge pushed platform(s) into an existing multi-arch index instead of overwriting other architectures
         #[arg(long)]
         merge: bool,
+        /// Optional path to a Markdown model card (`README.md`) to publish on Hugging Face
+        #[arg(long)]
+        readme: Option<PathBuf>,
         /// Local image reference(s) to push (multiple sources create a multi-arch OCI Image Index)
         #[arg(required = true)]
         sources: Vec<String>,
@@ -191,12 +194,21 @@ async fn main() -> Result<()> {
         Commands::Push {
             destination,
             merge,
+            readme,
             sources,
         } => {
+            let readme_text = match readme {
+                Some(p) => Some(
+                    std::fs::read_to_string(&p)
+                        .with_context(|| format!("failed to read model card {}", p.display()))?,
+                ),
+                None => None,
+            };
             let req = PushRequest {
                 sources,
                 destination,
                 merge,
+                readme: readme_text,
             };
             let resp: PushResponse =
                 uds_json(&sock, Method::POST, "/v1/images/push", Some(&req)).await?;
