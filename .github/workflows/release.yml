@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: release-${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+            bins: "bare bared"
+          - target: linux-amd64
+            os: ubuntu-24.04
+            bins: "bare bared bare-shim-kvm"
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            bins: "bare bared bare-shim-kvm"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package tarball + SHA256
+        run: |
+          mkdir -p dist/runbare-${{ matrix.target }}
+          for bin in ${{ matrix.bins }}; do
+            cp "target/release/${bin}" "dist/runbare-${{ matrix.target }}/"
+            strip "dist/runbare-${{ matrix.target }}/${bin}" || true
+          done
+          tar -C dist -czf "dist/runbare-${{ matrix.target }}.tar.gz" "runbare-${{ matrix.target }}"
+          (cd dist && shasum -a 256 "runbare-${{ matrix.target }}.tar.gz" > "runbare-${{ matrix.target }}.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runbare-${{ matrix.target }}
+          path: |
+            dist/runbare-${{ matrix.target }}.tar.gz
+            dist/runbare-${{ matrix.target }}.tar.gz.sha256
+
+  publish-release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS
+        run: cat artifacts/*.sha256 > artifacts/SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            artifacts/*.tar.gz artifacts/SHA256SUMS \
+            --title "runbare ${GITHUB_REF_NAME}" \
+            --generate-notes

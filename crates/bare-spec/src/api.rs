@@ -33,6 +33,10 @@ pub struct PushRequest {
     pub sources: Vec<String>,
     /// Destination reference: `hf://org/repo[@rev]` or `oci://registry/repo:tag`.
     pub destination: String,
+    /// When true, fetch any existing multi-arch index at the destination and merge
+    /// pushed platforms into it instead of overwriting other architectures.
+    #[serde(default)]
+    pub merge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

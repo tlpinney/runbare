@@ -30,6 +30,7 @@ pub async fn push_oci(
     registry: &str,
     repository: &str,
     reference: &str,
+    merge: bool,
 ) -> Result<PushResponse> {
     let scheme = oci_scheme(registry);
     let base = format!("{scheme}://{registry}");
@@ -37,7 +38,11 @@ pub async fn push_oci(
 
     let mut uploaded_digests: HashSet<String> = HashSet::new();
     let mut blobs_uploaded = 0usize;
-    let mut index_entries: Vec<Descriptor> = Vec::new();
+    let mut index_entries: Vec<Descriptor> = if merge {
+        fetch_existing_oci_index(http, &base, repository, reference, token.as_deref()).await
+    } else {
+        Vec::new()
+    };
     let mut last_manifest_digest = String::new();
 
     for src_ref in sources {
@@ -73,10 +78,11 @@ pub async fn push_oci(
         // 2. Push per-platform manifest
         let manifest_bytes = serde_json::to_vec(&manifest)?;
         let manifest_digest = sha256_prefixed(&manifest_bytes);
-        let manifest_ref = if sources.len() == 1 {
-            reference.to_string()
-        } else {
+        let will_publish_index = merge || sources.len() > 1;
+        let manifest_ref = if will_publish_index {
             manifest_digest.clone()
+        } else {
+            reference.to_string()
         };
 
         put_manifest(
@@ -90,6 +96,11 @@ pub async fn push_oci(
         )
         .await?;
 
+        index_entries.retain(|m| {
+            m.platform
+                .as_ref()
+                .is_none_or(|p| !p.matches_base(&config.platform))
+        });
         index_entries.push(Descriptor {
             media_type: media_types::OCI_IMAGE_MANIFEST.into(),
             digest: manifest_digest.clone(),
@@ -100,8 +111,8 @@ pub async fn push_oci(
         last_manifest_digest = manifest_digest;
     }
 
-    // 3. If >1 source, publish multi-arch OCI Image Index at `reference`
-    let final_digest = if sources.len() > 1 {
+    // 3. If >1 source or merging, publish multi-arch OCI Image Index at `reference`
+    let final_digest = if merge || sources.len() > 1 {
         let index = ImageIndex {
             schema_version: 2,
             media_type: media_types::OCI_IMAGE_INDEX.into(),
@@ -286,4 +297,28 @@ fn sha256_prefixed(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+async fn fetch_existing_oci_index(
+    http: &Client,
+    base: &str,
+    repository: &str,
+    reference: &str,
+    token: Option<&str>,
+) -> Vec<Descriptor> {
+    let url = format!("{base}/v2/{repository}/manifests/{reference}");
+    let mut req = http
+        .get(&url)
+        .header(header::ACCEPT, media_types::OCI_IMAGE_INDEX);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<ImageIndex>()
+            .await
+            .map(|idx| idx.manifests)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }

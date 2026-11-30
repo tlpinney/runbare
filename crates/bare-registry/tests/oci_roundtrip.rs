@@ -166,21 +166,36 @@ async fn multi_arch_oci_push_and_pull_roundtrip() {
         })
         .unwrap();
 
-    // Push both into a single multi-arch OCI Image Index
+    // Push darwin/arm64 first, then push linux/amd64 with merge=true into the same tag
     let client = RegistryClient::new().unwrap();
     let dest = format!("oci://{addr}/runbare/qwen3:v1");
-    let push_resp = client
+    let push_arm = client
         .push(
             &store_a,
             &PushRequest {
-                sources: vec!["local/qwen3:darwin".into(), "local/qwen3:linux".into()],
+                sources: vec!["local/qwen3:darwin".into()],
                 destination: dest.clone(),
+                merge: true,
             },
         )
         .await
         .unwrap();
-    assert_eq!(push_resp.manifests_pushed, 2);
-    assert_eq!(push_resp.blobs_uploaded, 6); // 2 configs + 2 kernels + 2 weights
+    assert_eq!(push_arm.manifests_pushed, 1);
+    assert_eq!(push_arm.blobs_uploaded, 3);
+
+    let push_x86 = client
+        .push(
+            &store_a,
+            &PushRequest {
+                sources: vec!["local/qwen3:linux".into()],
+                destination: dest.clone(),
+                merge: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(push_x86.manifests_pushed, 1);
+    assert_eq!(push_x86.blobs_uploaded, 3);
 
     // Store B: pull darwin/arm64 from the multi-arch index
     let dir_b = tempfile::tempdir().unwrap();

@@ -1,0 +1,65 @@
+#!/usr/bin/env sh
+# runbare installer — https://runbare.dev
+# Usage: curl -fsSL https://runbare.dev/install.sh | sh
+set -eu
+
+REPO="${RUNBARE_REPO:-tlpinney/runbare}"
+INSTALL_DIR="${RUNBARE_INSTALL_DIR:-$HOME/.local/bin}"
+VERSION="${RUNBARE_VERSION:-latest}"
+
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+
+case "$OS" in
+  darwin) OS="darwin" ;;
+  linux)  OS="linux" ;;
+  *) echo "Unsupported OS: $OS" >&2; exit 1 ;;
+esac
+
+case "$ARCH" in
+  arm64|aarch64) ARCH="arm64" ;;
+  x86_64|amd64)  ARCH="amd64" ;;
+  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+esac
+
+TARGET="${OS}-${ARCH}"
+case "$TARGET" in
+  darwin-arm64|linux-amd64|linux-arm64) ;;
+  *) echo "Unsupported target: $TARGET (supported: darwin-arm64, linux-amd64, linux-arm64)" >&2; exit 1 ;;
+esac
+
+if [ "$VERSION" = "latest" ]; then
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+else
+  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+
+TARBALL="runbare-${TARGET}.tar.gz"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "Downloading runbare (${TARGET}) from ${BASE_URL}/${TARBALL}..."
+curl -fsSL "${BASE_URL}/${TARBALL}" -o "${TMP_DIR}/${TARBALL}"
+curl -fsSL "${BASE_URL}/${TARBALL}.sha256" -o "${TMP_DIR}/${TARBALL}.sha256"
+
+if command -v shasum >/dev/null 2>&1; then
+  (cd "$TMP_DIR" && shasum -a 256 -c "${TARBALL}.sha256")
+elif command -v sha256sum >/dev/null 2>&1; then
+  (cd "$TMP_DIR" && sha256sum -c "${TARBALL}.sha256")
+fi
+
+tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
+mkdir -p "$INSTALL_DIR"
+cp "${TMP_DIR}/runbare-${TARGET}/"* "$INSTALL_DIR/"
+chmod +x "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared"
+if [ -f "${INSTALL_DIR}/bare-shim-kvm" ]; then
+  chmod +x "${INSTALL_DIR}/bare-shim-kvm"
+fi
+
+echo ""
+echo "Installed runbare to ${INSTALL_DIR}:"
+ls -1 "${TMP_DIR}/runbare-${TARGET}/"
+echo ""
+echo "Make sure ${INSTALL_DIR} is in your PATH, then run:"
+echo "  bared &"
+echo "  bare info"

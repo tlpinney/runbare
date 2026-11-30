@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>runbare — Bare-Metal LLM Micro-VM Runtime</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #0b0d10; color: #e6edf3; line-height: 1.6;
+      display: flex; justify-content: center; padding: 4rem 1.5rem;
+    }
+    main { max-width: 720px; width: 100%; }
+    h1 { font-size: 2.2rem; margin: 0 0 0.5rem; letter-spacing: -0.02em; }
+    .tag { color: #7ee787; font-size: 0.95rem; margin-bottom: 2rem; }
+    pre {
+      background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+      padding: 1rem 1.25rem; overflow-x: auto; font-size: 0.9rem;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin: 2rem 0; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem; }
+    .card h3 { margin: 0 0 0.4rem; font-size: 0.95rem; color: #79c0ff; }
+    .card p { margin: 0; font-size: 0.85rem; color: #8b949e; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>runbare</h1>
+    <div class="tag">OS-less bare-metal LLM micro-VMs. Zero Linux kernel. Pull from Hugging Face or OCI.</div>
+
+    <pre><code>curl -fsSL https://runbare.dev/install.sh | sh</code></pre>
+
+    <pre><code># Start the daemon (Unix socket + OpenAI :8080 scale-to-zero proxy)
+bared &amp;
+
+# Pull a multi-arch bare-metal VM image
+bare pull hf://tlpinney/runbare-qwen3-4b
+
+# Boot on demand (or send an OpenAI request to :8080)
+bare run hf://tlpinney/runbare-qwen3-4b
+bare ps</code></pre>
+
+    <div class="grid">
+      <div class="card">
+        <h3>Apple Silicon (HVF + Metal)</h3>
+        <p>Boots 4–7 KB ARM64 EL1h assembly kernels via Hypervisor.framework with zero-copy MAP_SHARED Metal weights.</p>
+      </div>
+      <div class="card">
+        <h3>Linux (/dev/kvm)</h3>
+        <p>Native Rust <code>bare-shim-kvm</code> for x86-64 and ARM64 bare-metal micro-VMs with per-process isolation.</p>
+      </div>
+      <div class="card">
+        <h3>Multi-Arch Registries</h3>
+        <p>Content-addressed SHA-256 store with native <code>hf://</code> and OCI Distribution v2 pull &amp; push.</p>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

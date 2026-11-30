@@ -50,6 +50,9 @@ enum Commands {
         /// Destination reference, e.g. hf://user/qwen3-bare or oci://ghcr.io/user/qwen3-bare:v1
         #[arg(long = "to")]
         destination: String,
+        /// Merge pushed platform(s) into an existing multi-arch index instead of overwriting other architectures
+        #[arg(long)]
+        merge: bool,
         /// Local image reference(s) to push (multiple sources create a multi-arch OCI Image Index)
         #[arg(required = true)]
         sources: Vec<String>,
@@ -179,11 +182,13 @@ async fn main() -> Result<()> {
         }
         Commands::Push {
             destination,
+            merge,
             sources,
         } => {
             let req = PushRequest {
                 sources,
                 destination,
+                merge,
             };
             let resp: PushResponse =
                 uds_json(&sock, Method::POST, "/v1/images/push", Some(&req)).await?;

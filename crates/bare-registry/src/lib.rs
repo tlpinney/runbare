@@ -86,7 +86,17 @@ impl RegistryClient {
                 ref repo_id,
                 ref revision,
                 ..
-            } => hf_push::push_hf(&self.http, store, &req.sources, repo_id, revision).await,
+            } => {
+                hf_push::push_hf(
+                    &self.http,
+                    store,
+                    &req.sources,
+                    repo_id,
+                    revision,
+                    req.merge,
+                )
+                .await
+            }
             ImageRef::Oci {
                 ref registry,
                 ref repository,
@@ -99,6 +109,7 @@ impl RegistryClient {
                     registry,
                     repository,
                     reference,
+                    req.merge,
                 )
                 .await
             }

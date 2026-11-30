@@ -261,7 +261,7 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         .unwrap_or("");
 
     let mut cmd = Command::new(shim_path);
-    if fname.contains("qwen3-turbo-vm") {
+    if fname.contains("qwen3-turbo-vm") || fname == "bare-shim-hvf" {
         cmd.arg("--serve")
             .arg(spec.listen_port.to_string())
             .arg("--host")

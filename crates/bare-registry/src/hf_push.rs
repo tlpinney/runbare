@@ -50,6 +50,7 @@ pub async fn push_hf(
     sources: &[String],
     repo_id: &str,
     revision: &str,
+    merge: bool,
 ) -> Result<PushResponse> {
     let token = crate::hf::resolve_hf_token().context(
         "Hugging Face token required (set HF_TOKEN or login to ~/.cache/huggingface/token)",
@@ -60,7 +61,11 @@ pub async fn push_hf(
     let mut lfs_objects: Vec<(String, String, u64, PathBuf)> = Vec::new(); // (repo_path, hex_oid, size, local_path)
     let mut seen_oids: HashSet<String> = HashSet::new();
     let mut json_files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut index_manifests: Vec<Descriptor> = Vec::new();
+    let mut index_manifests: Vec<Descriptor> = if merge {
+        fetch_existing_hf_index(http, &token, repo_id, revision).await
+    } else {
+        Vec::new()
+    };
 
     for src_ref in sources {
         let (_rec, mut manifest, config) = store.load_manifest_and_config(src_ref)?;
@@ -106,6 +111,12 @@ pub async fn push_hf(
         let manifest_digest = sha256_prefixed(&manifest_bytes);
         let mut idx_ann = BTreeMap::new();
         idx_ann.insert(annotations::FILENAME.into(), manifest_repo_path.clone());
+        // Replace any existing entry for this same platform when merging
+        index_manifests.retain(|m| {
+            m.platform
+                .as_ref()
+                .is_none_or(|p| !p.matches_base(&config.platform))
+        });
         index_manifests.push(Descriptor {
             media_type: media_types::OCI_IMAGE_MANIFEST.into(),
             digest: manifest_digest,
@@ -251,6 +262,23 @@ fn sha256_prefixed(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+async fn fetch_existing_hf_index(
+    http: &Client,
+    token: &str,
+    repo_id: &str,
+    revision: &str,
+) -> Vec<Descriptor> {
+    let url = format!("https://huggingface.co/{repo_id}/resolve/{revision}/runbare-index.json");
+    match http.get(&url).bearer_auth(token).send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<ImageIndex>()
+            .await
+            .map(|idx| idx.manifests)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 async fn ensure_hf_repo(http: &Client, token: &str, repo_id: &str) -> Result<()> {
