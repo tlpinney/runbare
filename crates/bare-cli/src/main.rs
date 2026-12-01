@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use tokio::net::UnixStream;
 
 #[derive(Debug, Parser)]
-#[command(name = "bare", about = "CLI for bared — bare-metal LLM micro-VMs (runbare.dev)")]
+#[command(name = "bare", about = "CLI for bared — bare-metal LLM micro-VMs (https://github.com/tlpinney/runbare)")]
 struct Cli {
     /// Path to bared Unix socket (default: ~/.bared/bared.sock)
     #[arg(long, global = true)]

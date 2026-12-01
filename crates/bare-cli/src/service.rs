@@ -296,7 +296,7 @@ async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<(
 
     let content = format!(
         r#"[Unit]
-Description=bared — Bare-metal LLM micro-VM daemon (runbare.dev)
+Description=bared — Bare-metal LLM micro-VM daemon (https://github.com/tlpinney/runbare)
 After=network-online.target
 
 [Service]

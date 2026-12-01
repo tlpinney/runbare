@@ -11,7 +11,7 @@ Prebuilt release binaries are published for **Apple Silicon (`darwin-arm64`)**, 
 curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh | sh
 ```
 
-*(Also available at `https://runbare.dev/install.sh`. Installs `bare`, `bared`, and on Linux `bare-shim-kvm` to `~/.local/bin` with SHA-256 verification.)*
+*(Installs `bare`, `bared`, and on Linux `bare-shim-kvm` from [GitHub Releases](https://github.com/tlpinney/runbare/releases) to `~/.local/bin` with SHA-256 verification.)*
 
 > **Linux `/dev/kvm` permissions:** Ensure your user is in the `kvm` group (`sudo usermod -aG kvm "$USER"` and re-login).
 

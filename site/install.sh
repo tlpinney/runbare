@@ -1,8 +1,7 @@
 #!/usr/bin/env sh
-# runbare installer — https://runbare.dev
+# runbare installer — https://github.com/tlpinney/runbare
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh | sh
-#   curl -fsSL https://runbare.dev/install.sh | sh
 set -eu
 
 REPO="${RUNBARE_REPO:-tlpinney/runbare}"

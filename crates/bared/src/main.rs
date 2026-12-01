@@ -26,7 +26,7 @@ use crate::proxy::{ProxyState, openai_router};
 use crate::supervisor::ShimSupervisor;
 
 #[derive(Debug, Parser)]
-#[command(name = "bared", about = "Bare-metal LLM micro-VM daemon (runbare.dev)")]
+#[command(name = "bared", about = "Bare-metal LLM micro-VM daemon (https://github.com/tlpinney/runbare)")]
 struct Args {
     /// Data directory for CAS blobs, SQLite DB, and run bundles (default: ~/.bared)
     #[arg(long)]

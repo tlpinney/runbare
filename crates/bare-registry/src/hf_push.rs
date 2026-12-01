@@ -297,7 +297,7 @@ tags:
 
 # {repo_id}
 
-Bare-metal LLM micro-VM image packaged for [**runbare**](https://runbare.dev) (`bare` / `bared`).
+Bare-metal LLM micro-VM image packaged for [**runbare**](https://github.com/tlpinney/runbare) (`bare` / `bared`).
 
 ## Quickstart
 

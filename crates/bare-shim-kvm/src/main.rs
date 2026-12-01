@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 #[derive(Debug, Parser)]
 #[command(
     name = "bare-shim-kvm",
-    about = "Linux /dev/kvm bare-metal micro-VM shim for bared (runbare.dev)"
+    about = "Linux /dev/kvm bare-metal micro-VM shim for bared (https://github.com/tlpinney/runbare)"
 )]
 struct Args {
     /// Path to ShimBundleSpec JSON file
