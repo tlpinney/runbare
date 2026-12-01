@@ -1,6 +1,8 @@
 #!/usr/bin/env sh
 # runbare installer — https://runbare.dev
-# Usage: curl -fsSL https://runbare.dev/install.sh | sh
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh | sh
+#   curl -fsSL https://runbare.dev/install.sh | sh
 set -eu
 
 REPO="${RUNBARE_REPO:-tlpinney/runbare}"
@@ -57,9 +59,20 @@ if [ -f "${INSTALL_DIR}/bare-shim-kvm" ]; then
 fi
 
 echo ""
-echo "Installed runbare to ${INSTALL_DIR}:"
+echo "Installed runbare (${TARGET}) to ${INSTALL_DIR}:"
 ls -1 "${TMP_DIR}/runbare-${TARGET}/"
+
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    echo ""
+    echo "Add ${INSTALL_DIR} to your PATH:"
+    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
+
 echo ""
-echo "Make sure ${INSTALL_DIR} is in your PATH, then start the daemon:"
+echo "Next steps:"
 echo "  bare service install"
-echo "  bare service status"
+echo "  bare pull hf://tlpinney/runbare-qwen3-4b"
+echo "  bare run hf://tlpinney/runbare-qwen3-4b"

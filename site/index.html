@@ -33,13 +33,13 @@
 
     <pre><code>curl -fsSL https://runbare.dev/install.sh | sh</code></pre>
 
-    <pre><code># Start the daemon (Unix socket + OpenAI :8080 scale-to-zero proxy)
-bared &amp;
+    <pre><code># Install &amp; start the background daemon (OpenAI :8080 scale-to-zero proxy)
+bare service install
 
 # Pull a multi-arch bare-metal VM image
 bare pull hf://tlpinney/runbare-qwen3-4b
 
-# Boot on demand (or send an OpenAI request to :8080)
+# Boot on demand (or send an OpenAI request directly to :8080)
 bare run hf://tlpinney/runbare-qwen3-4b
 bare ps</code></pre>
 

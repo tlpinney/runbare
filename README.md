@@ -2,68 +2,39 @@
 
 A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)**.
 
-## Supported Platforms
+## Quickstart
 
-| Platform | Hypervisor / Backend | Shim Binary |
-| :--- | :--- | :--- |
-| **`darwin/arm64`** | Apple `Hypervisor.framework` + Metal | `bare-shim-hvf` |
-| **`linux/amd64`** | Linux `/dev/kvm` | `bare-shim-kvm` |
-| **`linux/arm64`** | Linux `/dev/kvm` | `bare-shim-kvm` |
+### 1. Install prebuilt binaries
+Prebuilt release binaries are published for **Apple Silicon (`darwin-arm64`)**, **Linux `amd64`**, and **Linux `arm64`**:
 
-## Installation
-
-### Option 1: Prebuilt binaries (`runbare.dev`)
 ```bash
-curl -fsSL https://runbare.dev/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh | sh
 ```
-Installs `bare`, `bared`, and (on Linux) `bare-shim-kvm` to `~/.local/bin` and verifies SHA-256 checksums.
 
-### Option 2: Build from source (Rust 1.85+)
-```bash
-git clone https://github.com/tlpinney/runbare.git
-cd runbare
-cargo build --release --workspace
-
-mkdir -p ~/.local/bin
-cp target/release/bare target/release/bared ~/.local/bin/
-# On Linux, also install the KVM shim:
-cp target/release/bare-shim-kvm ~/.local/bin/ 2>/dev/null || true
-```
-Make sure `~/.local/bin` is on your `PATH`:
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-```
+*(Also available at `https://runbare.dev/install.sh`. Installs `bare`, `bared`, and on Linux `bare-shim-kvm` to `~/.local/bin` with SHA-256 verification.)*
 
 > **Linux `/dev/kvm` permissions:** Ensure your user is in the `kvm` group (`sudo usermod -aG kvm "$USER"` and re-login).
 
-## Start the Background Daemon (`bared`)
-
-Install `bared` as a native user background service (`launchd` with `ProcessType=Interactive` on macOS, `systemd --user` on Linux):
+### 2. Start the background daemon (`bared`)
+Installs and starts `bared` as a native user service (`launchd` with `ProcessType=Interactive` on macOS, `systemd --user` on Linux):
 
 ```bash
-bare service install      # installs & starts bared (socket: ~/.bared/bared.sock, OpenAI proxy: :8080)
-bare service status       # verify daemon health & platform
-bare service logs         # view recent daemon logs
+bare service install
+bare service status
 ```
 
-*(Other service commands: `bare service restart`, `bare service stop`, `bare service uninstall`.)*
-
-## Quickstart
+### 3. Pull & run a bare-metal model image
 
 ```bash
-# Pull a multi-arch bare-metal VM image from Hugging Face or an OCI registry
-# (set HF_TOKEN or login via ~/.cache/huggingface/token for private repos)
+# Pull a prebuilt multi-arch image from Hugging Face
 bare pull hf://tlpinney/runbare-qwen3-4b
 
-# List locally cached images
-bare images
-
-# Run a VM instance (or just hit http://127.0.0.1:8080/v1/chat/completions for scale-to-zero auto-boot)
+# Start the micro-VM (or skip this — :8080 auto-boots on first request)
 bare run hf://tlpinney/runbare-qwen3-4b
-bare ps
 ```
 
-Send an OpenAI-compatible request:
+Send an OpenAI-compatible chat request to the local `:8080` proxy:
+
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -74,20 +45,23 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-## Importing & Publishing Multi-Arch Images
+Manage running micro-VMs and cached images:
 
 ```bash
-# Import local artifacts (bare-metal kernel + zero-copy Q4M3 weights + optional EAGLE-3 speculator)
-bare import local/qwen3-4b:darwin-arm64 \
-  --kernel ./qwen3.bin \
-  --weights ./Qwen3-4B-Instruct-2507.q4m3 \
-  --speculator ./Qwen3-4B-Instruct-2507.eagle3.apache2.q4m3.v1.cache \
-  --arch qwen3 --quant q4m3 --kv-q8 --eagle --ctx 32768
-
-# Push (and merge across architectures) to Hugging Face or an OCI registry
-bare push --merge --readme ./README.md local/qwen3-4b:darwin-arm64 --to hf://tlpinney/runbare-qwen3-4b
-bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/tlpinney/runbare-qwen3-4b:v1
+bare ps                   # list running micro-VMs
+bare logs <vm-id>         # view shim logs
+bare stop <vm-id>         # stop a running micro-VM
+bare images               # list locally cached images
+bare service logs         # view daemon logs
 ```
+
+## Supported Platforms
+
+| Platform | Hypervisor / Backend | Release Archive |
+| :--- | :--- | :--- |
+| **`darwin/arm64`** (Apple Silicon) | Apple `Hypervisor.framework` + Metal | `runbare-darwin-arm64.tar.gz` |
+| **`linux/amd64`** | Linux `/dev/kvm` | `runbare-linux-amd64.tar.gz` |
+| **`linux/arm64`** | Linux `/dev/kvm` | `runbare-linux-arm64.tar.gz` |
 
 ## Architecture
 
@@ -105,6 +79,35 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/tlpinney/runbar
               │ spawns (1 process = 1 VM)   │
               ▼                             ▼
      bare-shim-hvf (macOS)         bare-shim-kvm (Linux)
+```
+
+## Building from Source (Rust 1.85+)
+
+```bash
+git clone https://github.com/tlpinney/runbare.git
+cd runbare
+cargo build --release --workspace
+
+mkdir -p ~/.local/bin
+cp target/release/bare target/release/bared ~/.local/bin/
+# On Linux, also install the KVM shim:
+cp target/release/bare-shim-kvm ~/.local/bin/ 2>/dev/null || true
+```
+
+## Packaging & Publishing Your Own Images
+
+For model authors creating new `runbare` images from local bare-metal artifacts:
+
+```bash
+bare import local/qwen3-4b:darwin-arm64 \
+  --kernel ./qwen3.bin \
+  --weights ./Qwen3-4B-Instruct-2507.q4m3 \
+  --speculator ./Qwen3-4B-Instruct-2507.eagle3.apache2.q4m3.v1.cache \
+  --arch qwen3 --quant q4m3 --kv-q8 --eagle --ctx 32768
+
+# Push (and merge across architectures) to Hugging Face or an OCI registry
+bare push --merge --readme ./README.md local/qwen3-4b:darwin-arm64 --to hf://<user>/<repo>
+bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/<user>/<repo>:v1
 ```
 
 ## Workspace Layout
