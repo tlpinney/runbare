@@ -1,3 +1,4 @@
+mod chat;
 mod service;
 
 use anyhow::{Context, Result, bail};
@@ -143,6 +144,9 @@ enum Commands {
 
     /// Show logs for a VM instance
     Logs { id: String },
+
+    /// Stream a chat prompt (or interactive REPL) against a bare-metal micro-VM
+    Chat(chat::ChatArgs),
 
     /// Manage bared as a background user service (launchd on macOS, systemd on Linux)
     Service {
@@ -345,6 +349,18 @@ async fn main() -> Result<()> {
             let logs: LogsResponse =
                 uds_json(&sock, Method::GET, &format!("/v1/vms/{id}/logs"), None::<&()>).await?;
             print!("{}", logs.logs);
+        }
+        Commands::Chat(args) => {
+            let discovered = if args.url.is_none() {
+                uds_json::<(), HealthResponse>(&sock, Method::GET, "/v1/health", None)
+                    .await
+                    .ok()
+                    .and_then(|h| h.openai_listen)
+                    .map(|addr| format!("http://{addr}"))
+            } else {
+                None
+            };
+            chat::run(args, discovered).await?;
         }
         Commands::Service { action } => {
             service::handle(action, &sock).await?;

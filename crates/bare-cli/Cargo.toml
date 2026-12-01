@@ -3,7 +3,6 @@ name = "bare-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 
 [[bin]]
@@ -16,9 +15,11 @@ bare-spec.workspace = true
 bare-store.workspace = true
 bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

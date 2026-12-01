@@ -23,27 +23,20 @@ bare service install
 bare service status
 ```
 
-### 3. Pull & run a bare-metal model image
+### 3. Pull & chat with a bare-metal model image
 
 ```bash
 # Pull a prebuilt multi-arch image from Hugging Face
 bare pull hf://tlpinney/runbare-qwen3-4b
 
-# Start the micro-VM (or skip this — :8080 auto-boots on first request)
-bare run hf://tlpinney/runbare-qwen3-4b
+# One-shot streaming prompt (auto-boots the micro-VM on first request)
+bare chat hf://tlpinney/runbare-qwen3-4b "Explain how an OS-less micro-VM boots"
+
+# Or start an interactive multi-turn chat REPL
+bare chat hf://tlpinney/runbare-qwen3-4b
 ```
 
-Send an OpenAI-compatible chat request to the local `:8080` proxy:
-
-```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "hf://tlpinney/runbare-qwen3-4b",
-    "max_tokens": 128,
-    "messages": [{"role": "user", "content": "Hello from bare metal!"}]
-  }'
-```
+Any OpenAI-compatible client (such as `pi`, Open WebUI, or `curl`) can also talk directly to `http://127.0.0.1:8080/v1/chat/completions` with `"model": "hf://tlpinney/runbare-qwen3-4b"`.
 
 Manage running micro-VMs and cached images:
 
@@ -116,7 +109,7 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/<user>/<repo>:v
 - `crates/bare-store` — SHA-256 Content-Addressable Store (CAS) and SQLite WAL metadata index.
 - `crates/bare-registry` — Hugging Face (`hf://`, LFS Batch + NDJSON Commit API) and OCI Distribution v2 (`oci://`) pull & multi-arch `--merge` push.
 - `crates/bared` — Daemon with Unix-socket control API, per-VM shim supervisor, and OpenAI HTTP/SSE scale-to-zero proxy.
-- `crates/bare-cli` — `bare` CLI (`info`, `pull`, `push`, `import`, `images`, `rmi`, `run`, `ps`, `stop`, `rm`, `logs`, `service`).
+- `crates/bare-cli` — `bare` CLI (`info`, `pull`, `push`, `import`, `images`, `rmi`, `run`, `chat`, `ps`, `stop`, `rm`, `logs`, `service`).
 - `crates/bare-shim-kvm` — Native Linux `/dev/kvm` bare-metal micro-VM shim (`kvm-ioctls`).
 
 ## License
