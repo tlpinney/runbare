@@ -86,7 +86,7 @@ pub struct RunRequest {
     pub reference: String,
     #[serde(default)]
     pub name: Option<String>,
-    /// Override shim binary path (e.g. `/Users/user/code/custom-kernel/build/qwen3-turbo-vm`).
+    /// Override shim binary path (e.g. `~/.local/bin/bare-shim-hvf` or `~/.local/bin/bare-shim-kvm`).
     #[serde(default)]
     pub shim_path: Option<PathBuf>,
     /// Explicit port to bind for the shim's OpenAI server (0 = auto-assign).

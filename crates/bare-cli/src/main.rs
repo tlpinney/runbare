@@ -63,7 +63,7 @@ enum Commands {
         sources: Vec<String>,
     },
 
-    /// Import local kernel + weights (e.g. from custom-kernel/build) as a runnable image
+    /// Import local kernel + weights as a runnable image
     Import {
         /// Local image tag, e.g. local/qwen3-4b:q4m3-eagle
         reference: String,
@@ -112,7 +112,7 @@ enum Commands {
         /// Optional friendly instance name
         #[arg(long)]
         name: Option<String>,
-        /// Override shim binary path (e.g. ~/code/custom-kernel/build/qwen3-turbo-vm)
+        /// Override shim binary path (e.g. ~/.local/bin/bare-shim-hvf)
         #[arg(long)]
         shim: Option<PathBuf>,
         /// Explicit local port to bind (default: auto-assigned)

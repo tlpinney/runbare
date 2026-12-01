@@ -246,14 +246,14 @@ impl ShimSupervisor {
             }
         }
         bail!(
-            "no shim binary found (looked for `{name}` in PATH). Pass `--shim <path>` (e.g. `custom-kernel/build/qwen3-turbo-vm`) or start `bared --default-shim <path>`"
+            "no shim binary found (looked for `{name}` in PATH). Pass `--shim <path>` or start `bared --default-shim <path>`"
         )
     }
 }
 
 /// Build the command line for either:
-/// - `custom-kernel`'s `qwen3-turbo-vm` (native CLI compatibility out of the box), or
-/// - a standard `bare-shim-hvf` / `bare-shim-kvm` binary (`--bundle <spec.json>`).
+/// - the native macOS `bare-shim-hvf` CLI flags, or
+/// - a standard `--bundle <spec.json>` shim (e.g. `bare-shim-kvm`).
 fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path) -> Command {
     let fname = shim_path
         .file_name()

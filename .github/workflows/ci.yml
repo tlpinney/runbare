@@ -65,5 +65,9 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
+          if [ -z "${HF_TOKEN:-}" ]; then
+            echo "Skipping live private HF test (HF_TOKEN secret not available, e.g. fork PR)."
+            exit 0
+          fi
           chmod +x scripts/ci_hf_kvm_e2e.sh
           ./scripts/ci_hf_kvm_e2e.sh hf://tlpinney/bared-smoke-test

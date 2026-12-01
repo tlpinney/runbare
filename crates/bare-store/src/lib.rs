@@ -300,7 +300,7 @@ impl Store {
         Ok((rec, manifest, config))
     }
 
-    /// Import local files (e.g. from `custom-kernel/build/`) into the CAS as a runnable image.
+    /// Import local kernel and weight files into the CAS as a runnable image.
     pub fn import_local(&self, req: &ImportRequest) -> Result<ImageRecord> {
         let canonical_ref = ImageRef::parse(&req.reference)?.canonical();
         let mut layers = Vec::new();

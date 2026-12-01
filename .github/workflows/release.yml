@@ -71,6 +71,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            artifacts/*.tar.gz artifacts/SHA256SUMS \
+            artifacts/*.tar.gz artifacts/*.sha256 artifacts/SHA256SUMS \
             --title "runbare ${GITHUB_REF_NAME}" \
             --generate-notes

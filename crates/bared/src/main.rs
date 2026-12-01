@@ -40,7 +40,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8080")]
     openai_listen: String,
 
-    /// Default shim binary path (e.g. ~/code/custom-kernel/build/qwen3-turbo-vm)
+    /// Default shim binary path (e.g. ~/.local/bin/bare-shim-hvf or ~/.local/bin/bare-shim-kvm)
     #[arg(long)]
     default_shim: Option<PathBuf>,
 }
