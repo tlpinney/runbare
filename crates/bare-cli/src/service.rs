@@ -151,6 +151,8 @@ async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<(
         <key>PATH</key>
         <string>{path_env}</string>
     </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
