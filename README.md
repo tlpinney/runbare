@@ -115,3 +115,12 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/tlpinney/runbar
 - `crates/bared` — Daemon with Unix-socket control API, per-VM shim supervisor, and OpenAI HTTP/SSE scale-to-zero proxy.
 - `crates/bare-cli` — `bare` CLI (`info`, `pull`, `push`, `import`, `images`, `rmi`, `run`, `ps`, `stop`, `rm`, `logs`, `service`).
 - `crates/bare-shim-kvm` — Native Linux `/dev/kvm` bare-metal micro-VM shim (`kvm-ioctls`).
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
