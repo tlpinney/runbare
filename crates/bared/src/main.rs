@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
             metrics: metrics.clone(),
             openai_listen: Some(addr.clone()),
             http: reqwest::Client::new(),
+            boot_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         };
         let proxy_app = openai_router(proxy_state);
         let tcp = TcpListener::bind(&addr).await?;

@@ -12,10 +12,12 @@ use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use reqwest::Client;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::anthropic;
@@ -29,6 +31,7 @@ pub struct ProxyState {
     pub metrics: MetricsRegistry,
     pub openai_listen: Option<String>,
     pub http: Client,
+    pub boot_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 pub fn openai_router(state: ProxyState) -> Router {
@@ -106,6 +109,16 @@ pub(crate) async fn ensure_vm_running(
     state: &ProxyState,
     resolved_model: &str,
 ) -> Result<VmInstance, (StatusCode, String)> {
+    // Single-flight per-model lock: coalesces concurrent cold-boot requests so no caller
+    // forwards traffic before `wait_for_tcp` succeeds (preventing spurious 502s & duplicate VMs).
+    let model_lock = {
+        let mut map = state.boot_locks.lock().await;
+        map.entry(resolved_model.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = model_lock.lock().await;
+
     if let Some(vm) = state.supervisor.find_running_for_model(resolved_model).await {
         return Ok(vm);
     }
