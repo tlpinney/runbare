@@ -5,6 +5,7 @@ mod supervisor;
 use anyhow::Result;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -16,12 +17,15 @@ use bare_spec::{
     RunRequest,
 };
 use bare_store::Store;
+use bytes::Bytes;
 use clap::Parser;
 use serde::Deserialize;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpListener, UnixListener};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::metrics::MetricsRegistry;
 use crate::proxy::{ProxyState, openai_router};
@@ -45,6 +49,10 @@ struct Args {
     /// Default shim binary path (e.g. ~/.local/bin/bare-shim-hvf or ~/.local/bin/bare-shim-kvm)
     #[arg(long)]
     default_shim: Option<PathBuf>,
+
+    /// Scale-to-zero idle timeout in seconds (0 disables auto-sleep)
+    #[arg(long, default_value_t = 300)]
+    idle_timeout: u64,
 }
 
 #[derive(Clone)]
@@ -76,8 +84,36 @@ async fn main() -> Result<()> {
 
     let registry = Arc::new(RegistryClient::new()?);
     let supervisor = Arc::new(ShimSupervisor::new(Arc::clone(&store), args.default_shim));
-    let metrics = MetricsRegistry::new();
+    let idle_timeout = if args.idle_timeout == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(args.idle_timeout))
+    };
+    let metrics = MetricsRegistry::new(idle_timeout);
     metrics.spawn_sampler();
+
+    if let Some(limit) = idle_timeout {
+        let reaper_sup = Arc::clone(&supervisor);
+        let reaper_metrics = metrics.clone();
+        let limit_secs = limit.as_secs();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                let vms = reaper_sup.list().await;
+                for vm_id in reaper_metrics.idle_vms_to_reap(&vms) {
+                    info!(
+                        vm_id = %vm_id,
+                        idle_timeout_secs = limit_secs,
+                        "scale-to-zero: stopping idle VM"
+                    );
+                    if let Err(e) = reaper_sup.stop(&vm_id).await {
+                        warn!(vm_id = %vm_id, error = %e, "failed to stop idle VM");
+                    }
+                }
+            }
+        });
+    }
     let openai_listen = if args.openai_listen.is_empty() {
         None
     } else {
@@ -212,7 +248,10 @@ async fn list_vms(State(s): State<AppState>) -> impl IntoResponse {
 
 async fn run_vm(State(s): State<AppState>, Json(req): Json<RunRequest>) -> Response {
     match s.supervisor.run(&req).await {
-        Ok(vm) => Json(vm).into_response(),
+        Ok(vm) => {
+            s.metrics.touch_vm(&vm.id);
+            Json(vm).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -231,9 +270,122 @@ async fn remove_vm(State(s): State<AppState>, Path(id): Path<String>) -> Respons
     }
 }
 
-async fn vm_logs(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    match s.supervisor.logs(&id).await {
-        Ok((vm_id, logs)) => Json(LogsResponse { id: vm_id, logs }).into_response(),
-        Err(e) => err_resp(StatusCode::NOT_FOUND, e),
+#[derive(Deserialize, Default)]
+struct LogsQuery {
+    #[serde(default)]
+    follow: bool,
+    #[serde(default)]
+    tail: Option<usize>,
+}
+
+async fn vm_logs(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> Response {
+    if !q.follow {
+        return match s.supervisor.logs(&id).await {
+            Ok((vm_id, logs)) => {
+                let logs = apply_tail(&logs, q.tail);
+                Json(LogsResponse { id: vm_id, logs }).into_response()
+            }
+            Err(e) => err_resp(StatusCode::NOT_FOUND, e),
+        };
     }
+
+    let (vm_id, log_path) = match s.supervisor.log_path(&id).await {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::NOT_FOUND, e),
+    };
+
+    let sup = Arc::clone(&s.supervisor);
+    let tail_lines = q.tail;
+
+    let stream = futures_util::stream::unfold(
+        (true, 0u64, log_path, vm_id, sup, tail_lines),
+        |(first, mut offset, path, vm_id, sup, tail_lines)| async move {
+            if first {
+                let (initial, len) = read_initial_logs(&path, tail_lines);
+                offset = len;
+                if !initial.is_empty() {
+                    return Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(initial)),
+                        (false, offset, path, vm_id, sup, None),
+                    ));
+                }
+            }
+
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Some((chunk, new_off)) = read_from_offset(&path, offset) {
+                    offset = new_off;
+                    if !chunk.is_empty() {
+                        return Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(chunk)),
+                            (false, offset, path, vm_id, sup, None),
+                        ));
+                    }
+                }
+                if !sup.is_running(&vm_id).await {
+                    // Drain any final bytes written just before exit
+                    if let Some((chunk, new_off)) = read_from_offset(&path, offset) {
+                        if !chunk.is_empty() {
+                            return Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from(chunk)),
+                                (false, new_off, path, vm_id, sup, None),
+                            ));
+                        }
+                    }
+                    return None;
+                }
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+fn apply_tail(content: &str, tail: Option<usize>) -> String {
+    let Some(n) = tail else {
+        return content.to_string();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() <= n {
+        return content.to_string();
+    }
+    let mut out = lines[lines.len() - n..].join("\n");
+    if content.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn read_initial_logs(path: &std::path::Path, tail: Option<usize>) -> (Vec<u8>, u64) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (Vec::new(), 0);
+    };
+    let len = bytes.len() as u64;
+    if tail.is_some() {
+        let s = String::from_utf8_lossy(&bytes);
+        (apply_tail(&s, tail).into_bytes(), len)
+    } else {
+        (bytes, len)
+    }
+}
+
+fn read_from_offset(path: &std::path::Path, offset: u64) -> Option<(Vec<u8>, u64)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= offset {
+        return None;
+    }
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let new_off = offset + buf.len() as u64;
+    Some((buf, new_off))
 }

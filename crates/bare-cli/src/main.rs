@@ -143,8 +143,17 @@ enum Commands {
     /// Remove a VM instance and its bundle directory
     Rm { id: String },
 
-    /// Show logs for a VM instance
-    Logs { id: String },
+    /// Show or stream logs for a VM instance
+    Logs {
+        /// VM ID or name
+        id: String,
+        /// Follow log output live (like `docker logs -f`)
+        #[arg(short, long)]
+        follow: bool,
+        /// Show only the last N lines
+        #[arg(short = 'n', long)]
+        tail: Option<usize>,
+    },
 
     /// Stream a chat prompt (or interactive REPL) against a bare-metal micro-VM
     Chat(chat::ChatArgs),
@@ -349,10 +358,26 @@ async fn main() -> Result<()> {
             uds_empty(&sock, Method::DELETE, &format!("/v1/vms/{id}")).await?;
             println!("removed {id}");
         }
-        Commands::Logs { id } => {
-            let logs: LogsResponse =
-                uds_json(&sock, Method::GET, &format!("/v1/vms/{id}/logs"), None::<&()>).await?;
-            print!("{}", logs.logs);
+        Commands::Logs { id, follow, tail } => {
+            let mut qs = Vec::new();
+            if follow {
+                qs.push("follow=true".to_string());
+            }
+            if let Some(n) = tail {
+                qs.push(format!("tail={n}"));
+            }
+            let path = if qs.is_empty() {
+                format!("/v1/vms/{id}/logs")
+            } else {
+                format!("/v1/vms/{id}/logs?{}", qs.join("&"))
+            };
+            if follow {
+                uds_stream_stdout(&sock, &path).await?;
+            } else {
+                let logs: LogsResponse =
+                    uds_json(&sock, Method::GET, &path, None::<&()>).await?;
+                print!("{}", logs.logs);
+            }
         }
         Commands::Chat(args) => {
             let discovered = if args.url.is_none() {
@@ -410,6 +435,49 @@ async fn uds_raw<B: Serialize>(
     let status = resp.status();
     let bytes = resp.into_body().collect().await?.to_bytes();
     Ok((status, bytes))
+}
+
+async fn uds_stream_stdout(sock: &Path, path: &str) -> Result<()> {
+    use std::io::Write;
+
+    let stream = UnixStream::connect(sock).await.with_context(|| {
+        format!(
+            "could not connect to bared at {} (is `bared` running?)",
+            sock.display()
+        )
+    })?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))?;
+
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let mut body = resp.into_body();
+    if !status.is_success() {
+        let bytes = body.collect().await?.to_bytes();
+        if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes) {
+            bail!("bared error ({status}): {}", err.error);
+        }
+        bail!("bared error ({status}): {}", String::from_utf8_lossy(&bytes));
+    }
+
+    let mut stdout = std::io::stdout();
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        if let Some(data) = frame.data_ref() {
+            stdout.write_all(data)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn uds_json<B: Serialize, T: DeserializeOwned>(

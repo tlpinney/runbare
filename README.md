@@ -43,7 +43,7 @@ Manage running micro-VMs and cached images:
 ```bash
 bare top                  # live btop-style TUI dashboard (sparkline, RSS, TTFT, tok/s, logs)
 bare ps                   # list running micro-VMs
-bare logs <vm-id>         # view shim logs
+bare logs -f <vm-id>      # stream shim logs live (supports `-n <lines>`)
 bare stop <vm-id>         # stop a running micro-VM
 bare images               # list locally cached images
 bare service logs         # view daemon logs

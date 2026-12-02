@@ -276,7 +276,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         .split(area);
 
     let (title_line, mem_ratio, mem_label, proxy_line) = if let Some(s) = &app.stats {
-        let title = Line::from(vec![
+        let mut title_spans = vec![
             Span::styled(
                 format!(" runbare v{} ", s.version),
                 Style::default()
@@ -289,7 +289,14 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
                 format!(" · up {}", fmt_uptime(s.uptime_secs)),
                 Style::default().fg(Color::Gray),
             ),
-        ]);
+        ];
+        if let Some(ttl) = s.idle_timeout_secs {
+            title_spans.push(Span::styled(
+                format!(" · sleep {}", fmt_uptime(ttl)),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let title = Line::from(title_spans);
 
         let ratio = if s.host.total_mem_bytes > 0 {
             (s.host.used_mem_bytes as f64 / s.host.total_mem_bytes as f64).clamp(0.0, 1.0)
@@ -418,7 +425,8 @@ fn draw_sparkline(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_vm_table(f: &mut Frame, area: Rect, app: &mut App) {
     let header_cells = [
-        "STATE", "ID", "IMAGE", "PID", "UPTIME", "RSS", "CPU%", "TTFT", "TOK/S", "REQS", "TOKENS",
+        "STATE", "ID", "IMAGE", "PID", "UPTIME", "SLEEP", "RSS", "CPU%", "TTFT", "TOK/S", "REQS",
+        "TOKENS",
     ]
     .into_iter()
     .map(|h| {
@@ -431,6 +439,7 @@ fn draw_vm_table(f: &mut Frame, area: Rect, app: &mut App) {
     let header = Row::new(header_cells).height(1);
 
     let rows: Vec<Row> = if let Some(s) = &app.stats {
+        let idle_limit = s.idle_timeout_secs;
         s.vms
             .iter()
             .map(|v| {
@@ -456,6 +465,26 @@ fn draw_vm_table(f: &mut Frame, area: Rect, app: &mut App) {
                     fmt_uptime(v.uptime_secs)
                 } else {
                     "-".into()
+                };
+                let (sleep_txt, sleep_style) = match (v.vm.status, v.active_streams, v.idle_secs, idle_limit) {
+                    (VmStatus::Running, active, _, _) if active > 0 => (
+                        "active".to_string(),
+                        Style::default().fg(Color::Green),
+                    ),
+                    (VmStatus::Running, 0, Some(idle), Some(limit)) => {
+                        let rem = limit.saturating_sub(idle);
+                        let st = if rem <= 30 {
+                            Style::default().fg(Color::Yellow)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        };
+                        (fmt_uptime(rem), st)
+                    }
+                    (VmStatus::Running, 0, Some(idle), None) => (
+                        format!("off ({})", fmt_uptime(idle)),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    _ => ("-".to_string(), Style::default().fg(Color::DarkGray)),
                 };
                 let rss = if v.rss_bytes > 0 {
                     human_bytes(v.rss_bytes)
@@ -485,6 +514,7 @@ fn draw_vm_table(f: &mut Frame, area: Rect, app: &mut App) {
                     Cell::from(v.vm.image_ref.clone()),
                     Cell::from(pid),
                     Cell::from(uptime),
+                    Cell::from(sleep_txt).style(sleep_style),
                     Cell::from(rss),
                     Cell::from(cpu),
                     Cell::from(ttft),
@@ -508,8 +538,9 @@ fn draw_vm_table(f: &mut Frame, area: Rect, app: &mut App) {
     let widths = [
         Constraint::Length(9),
         Constraint::Length(12),
-        Constraint::Min(22),
+        Constraint::Min(20),
         Constraint::Length(7),
+        Constraint::Length(8),
         Constraint::Length(8),
         Constraint::Length(9),
         Constraint::Length(6),
@@ -609,8 +640,9 @@ fn print_once(s: &StatsResponse) {
         s.aggregate_tok_s,
     );
     println!(
-        "{:<9} {:<12} {:<36} {:<7} {:<8} {:<9} {:<6} {:<7} {:<8} {:<5} {}",
-        "STATE", "ID", "IMAGE", "PID", "UPTIME", "RSS", "CPU%", "TTFT", "TOK/S", "REQS", "TOKENS"
+        "{:<9} {:<12} {:<34} {:<7} {:<8} {:<8} {:<9} {:<6} {:<7} {:<8} {:<5} {}",
+        "STATE", "ID", "IMAGE", "PID", "UPTIME", "SLEEP", "RSS", "CPU%", "TTFT", "TOK/S", "REQS",
+        "TOKENS"
     );
     for v in &s.vms {
         let state = match v.vm.status {
@@ -625,6 +657,11 @@ fn print_once(s: &StatsResponse) {
             .pid
             .map(|p| p.to_string())
             .unwrap_or_else(|| "-".into());
+        let sleep = match (v.vm.status, v.active_streams, v.idle_secs, s.idle_timeout_secs) {
+            (VmStatus::Running, active, _, _) if active > 0 => "active".into(),
+            (VmStatus::Running, 0, Some(idle), Some(limit)) => fmt_uptime(limit.saturating_sub(idle)),
+            _ => "-".into(),
+        };
         let rss = if v.rss_bytes > 0 {
             human_bytes(v.rss_bytes)
         } else {
@@ -642,12 +679,13 @@ fn print_once(s: &StatsResponse) {
             "-".into()
         };
         println!(
-            "{:<9} {:<12} {:<36} {:<7} {:<8} {:<9} {:<6.1} {:<7} {:<8} {:<5} {}",
+            "{:<9} {:<12} {:<34} {:<7} {:<8} {:<8} {:<9} {:<6.1} {:<7} {:<8} {:<5} {}",
             state,
             v.vm.id,
             v.vm.image_ref,
             pid,
             fmt_uptime(v.uptime_secs),
+            sleep,
             rss,
             v.cpu_percent,
             ttft,

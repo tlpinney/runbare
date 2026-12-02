@@ -14,6 +14,7 @@ struct VmMetrics {
     total_tokens: u64,
     last_ttft_ms: Option<f64>,
     last_tok_s: Option<f64>,
+    last_activity: Option<Instant>,
     recent_tokens: VecDeque<(Instant, u64)>,
 }
 
@@ -42,6 +43,7 @@ impl VmMetrics {
 
 struct Inner {
     started_at: Instant,
+    idle_timeout: Option<Duration>,
     per_vm: HashMap<String, VmMetrics>,
     total_requests: u64,
     total_tokens: u64,
@@ -54,7 +56,7 @@ pub struct MetricsRegistry {
 }
 
 impl MetricsRegistry {
-    pub fn new() -> Self {
+    pub fn new(idle_timeout: Option<Duration>) -> Self {
         let mut hist = VecDeque::with_capacity(HISTORY_LEN);
         for _ in 0..HISTORY_LEN {
             hist.push_back(0);
@@ -62,12 +64,53 @@ impl MetricsRegistry {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 started_at: Instant::now(),
+                idle_timeout,
                 per_vm: HashMap::new(),
                 total_requests: 0,
                 total_tokens: 0,
                 tok_s_history: hist,
             })),
         }
+    }
+
+    pub fn touch_vm(&self, vm_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let m = g.per_vm.entry(vm_id.to_string()).or_default();
+        m.last_activity = Some(Instant::now());
+    }
+
+    /// Return IDs of running VMs that have no active streams and have exceeded `idle_timeout`.
+    pub fn idle_vms_to_reap(&self, vms: &[VmInstance]) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        let Some(limit) = g.idle_timeout else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let utc_now = Utc::now();
+        let mut to_reap = Vec::new();
+
+        for vm in vms {
+            if vm.status != VmStatus::Running {
+                continue;
+            }
+            let (active, idle_dur) = if let Some(m) = g.per_vm.get(&vm.id) {
+                let idle = m
+                    .last_activity
+                    .map(|t| now.duration_since(t))
+                    .unwrap_or_else(|| {
+                        Duration::from_secs((utc_now - vm.created_at).num_seconds().max(0) as u64)
+                    });
+                (m.active_streams, idle)
+            } else {
+                let idle =
+                    Duration::from_secs((utc_now - vm.created_at).num_seconds().max(0) as u64);
+                (0, idle)
+            };
+            if active == 0 && idle_dur >= limit {
+                to_reap.push(vm.id.clone());
+            }
+        }
+        to_reap
     }
 
     pub fn spawn_sampler(&self) {
@@ -97,12 +140,14 @@ impl MetricsRegistry {
         let m = g.per_vm.entry(vm_id.to_string()).or_default();
         m.active_streams = m.active_streams.saturating_add(1);
         m.total_requests += 1;
+        m.last_activity = Some(Instant::now());
     }
 
     pub fn on_first_token(&self, vm_id: &str, ttft_ms: f64) {
         let mut g = self.inner.lock().unwrap();
         let m = g.per_vm.entry(vm_id.to_string()).or_default();
         m.last_ttft_ms = Some(ttft_ms);
+        m.last_activity = Some(Instant::now());
     }
 
     pub fn on_tokens(&self, vm_id: &str, count: u64) {
@@ -114,6 +159,7 @@ impl MetricsRegistry {
         g.total_tokens += count;
         let m = g.per_vm.entry(vm_id.to_string()).or_default();
         m.total_tokens += count;
+        m.last_activity = Some(now);
         m.recent_tokens.push_back((now, count));
         m.prune(now);
     }
@@ -122,6 +168,7 @@ impl MetricsRegistry {
         let mut g = self.inner.lock().unwrap();
         let m = g.per_vm.entry(vm_id.to_string()).or_default();
         m.active_streams = m.active_streams.saturating_sub(1);
+        m.last_activity = Some(Instant::now());
         if let Some(rate) = final_tok_s {
             m.last_tok_s = Some(rate);
         }
@@ -161,20 +208,42 @@ impl MetricsRegistry {
                 0
             };
 
-            let (active_streams, total_requests, total_tokens, last_ttft_ms, current_tok_s, last_tok_s) =
-                if let Some(m) = g.per_vm.get_mut(&vm.id) {
-                    let cur = m.current_tok_s(now);
-                    (
-                        m.active_streams,
-                        m.total_requests,
-                        m.total_tokens,
-                        m.last_ttft_ms,
-                        cur,
-                        m.last_tok_s,
-                    )
+            let (
+                active_streams,
+                total_requests,
+                total_tokens,
+                last_ttft_ms,
+                current_tok_s,
+                last_tok_s,
+                last_activity,
+            ) = if let Some(m) = g.per_vm.get_mut(&vm.id) {
+                let cur = m.current_tok_s(now);
+                (
+                    m.active_streams,
+                    m.total_requests,
+                    m.total_tokens,
+                    m.last_ttft_ms,
+                    cur,
+                    m.last_tok_s,
+                    m.last_activity,
+                )
+            } else {
+                (0, 0, 0, None, 0.0, None, None)
+            };
+
+            let idle_secs = if vm.status == VmStatus::Running {
+                if active_streams > 0 {
+                    Some(0)
                 } else {
-                    (0, 0, 0, None, 0.0, None)
-                };
+                    Some(
+                        last_activity
+                            .map(|t| now.duration_since(t).as_secs())
+                            .unwrap_or(uptime_secs),
+                    )
+                }
+            } else {
+                None
+            };
 
             active_streams_total = active_streams_total.saturating_add(active_streams);
             agg_tok_s += current_tok_s;
@@ -190,6 +259,7 @@ impl MetricsRegistry {
                 last_ttft_ms,
                 current_tok_s,
                 last_tok_s,
+                idle_secs,
             });
         }
 
@@ -198,6 +268,7 @@ impl MetricsRegistry {
             platform,
             openai_listen,
             uptime_secs: g.started_at.elapsed().as_secs(),
+            idle_timeout_secs: g.idle_timeout.map(|d| d.as_secs()),
             host,
             total_requests: g.total_requests,
             active_streams: active_streams_total,

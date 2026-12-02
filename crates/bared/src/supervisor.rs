@@ -224,6 +224,21 @@ impl ShimSupervisor {
         Ok((managed.instance.id.clone(), content))
     }
 
+    pub async fn log_path(&self, id_or_name: &str) -> Result<(String, PathBuf)> {
+        let map = self.vms.read().await;
+        let key = find_key(&map, id_or_name)
+            .with_context(|| format!("VM not found: {id_or_name}"))?;
+        let managed = &map[&key];
+        Ok((managed.instance.id.clone(), managed.instance.log_path.clone()))
+    }
+
+    pub async fn is_running(&self, id: &str) -> bool {
+        let map = self.vms.read().await;
+        map.get(id)
+            .map(|m| matches!(m.instance.status, VmStatus::Running | VmStatus::Starting))
+            .unwrap_or(false)
+    }
+
     fn resolve_shim(&self, override_path: &Option<PathBuf>, platform: &Platform) -> Result<PathBuf> {
         if let Some(p) = override_path {
             if !p.exists() {

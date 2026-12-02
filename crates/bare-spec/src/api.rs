@@ -157,6 +157,8 @@ pub struct VmStats {
     pub last_ttft_ms: Option<f64>,
     pub current_tok_s: f64,
     pub last_tok_s: Option<f64>,
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +168,8 @@ pub struct StatsResponse {
     pub platform: crate::Platform,
     pub openai_listen: Option<String>,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
     pub host: HostStats,
     pub total_requests: u64,
     pub active_streams: u32,
