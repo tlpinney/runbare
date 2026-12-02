@@ -38,6 +38,9 @@ pub fn resolve_alias(raw: &str) -> &str {
     match raw.trim() {
         "qwen3-4b" | "qwen3:4b" | "runbare-qwen3-4b" => "hf://tlpinney/runbare-qwen3-4b",
         "qwen3-8b" | "qwen3:8b" | "runbare-qwen3-8b" => "hf://tlpinney/runbare-qwen3-8b",
+        "inkling-2-mini" | "inkling2-mini" | "inkling-2:mini" | "runbare-inkling-2-mini" => {
+            "hf://tlpinney/runbare-inkling-2-mini"
+        }
         other => other,
     }
 }
@@ -190,6 +193,14 @@ mod tests {
     fn resolves_short_aliases() {
         assert_eq!(resolve_alias("qwen3-4b"), "hf://tlpinney/runbare-qwen3-4b");
         assert_eq!(resolve_alias("qwen3:4b"), "hf://tlpinney/runbare-qwen3-4b");
+        assert_eq!(
+            resolve_alias("inkling-2-mini"),
+            "hf://tlpinney/runbare-inkling-2-mini"
+        );
+        assert_eq!(
+            ImageRef::parse("inkling2-mini").unwrap().canonical(),
+            "hf://tlpinney/runbare-inkling-2-mini"
+        );
         assert_eq!(
             ImageRef::parse("qwen3-4b").unwrap().canonical(),
             "hf://tlpinney/runbare-qwen3-4b"

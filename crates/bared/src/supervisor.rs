@@ -90,7 +90,7 @@ impl ShimSupervisor {
             None => None,
         };
 
-        let shim_path = self.resolve_shim(&req.shim_path, &config.platform)?;
+        let shim_path = self.resolve_shim(&req.shim_path, &config.platform, &config.model_arch)?;
         let port = match req.port {
             Some(p) if p > 0 => p,
             _ => allocate_free_port()?,
@@ -239,12 +239,37 @@ impl ShimSupervisor {
             .unwrap_or(false)
     }
 
-    fn resolve_shim(&self, override_path: &Option<PathBuf>, platform: &Platform) -> Result<PathBuf> {
+    fn resolve_shim(
+        &self,
+        override_path: &Option<PathBuf>,
+        platform: &Platform,
+        model_arch: &str,
+    ) -> Result<PathBuf> {
         if let Some(p) = override_path {
             if !p.exists() {
                 bail!("shim binary not found at {}", p.display());
             }
             return Ok(p.clone());
+        }
+        // Architecture-specific shim lookup (e.g. `inkling2_loop` -> `bare-shim-inkling2`)
+        if model_arch == "inkling2_loop" {
+            let arch_shim = "bare-shim-inkling2";
+            if let Some(p) = &self.default_shim
+                && let Some(dir) = p.parent()
+            {
+                let sibling = dir.join(arch_shim);
+                if sibling.exists() {
+                    return Ok(sibling);
+                }
+            }
+            if let Ok(path_var) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join(arch_shim);
+                    if candidate.exists() {
+                        return Ok(candidate);
+                    }
+                }
+            }
         }
         if let Some(p) = &self.default_shim
             && p.exists()
@@ -267,7 +292,8 @@ impl ShimSupervisor {
 }
 
 /// Build the command line for either:
-/// - the native macOS `bare-shim-hvf` CLI flags, or
+/// - the native macOS `bare-shim-hvf` CLI flags,
+/// - the `bare-shim-inkling2` CLI flags for `inkling2_loop` models, or
 /// - a standard `--bundle <spec.json>` shim (e.g. `bare-shim-kvm`).
 fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path) -> Command {
     let fname = shim_path
@@ -276,7 +302,27 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         .unwrap_or("");
 
     let mut cmd = Command::new(shim_path);
-    if fname.contains("qwen3-turbo-vm") || fname == "bare-shim-hvf" {
+    if fname.contains("inkling2") {
+        cmd.arg("--serve")
+            .arg(spec.listen_port.to_string())
+            .arg("--host")
+            .arg(&spec.listen_host)
+            .arg("--cache")
+            .arg(&spec.weights_path)
+            .arg("--model-id")
+            .arg(
+                spec.config
+                    .model_alias
+                    .as_deref()
+                    .unwrap_or(&spec.image_ref),
+            );
+        if let Some(tok) = &spec.tokenizer_path {
+            cmd.arg("--tokenizer").arg(tok);
+        }
+        if spec.config.use_spec {
+            cmd.arg("--draft-n").arg("1");
+        }
+    } else if fname.contains("qwen3-turbo-vm") || fname == "bare-shim-hvf" {
         cmd.arg("--serve")
             .arg(spec.listen_port.to_string())
             .arg("--host")
