@@ -14,6 +14,8 @@ use tracing::info;
 #[derive(Debug, Deserialize)]
 struct LfsBatchResponse {
     #[serde(default)]
+    transfer: Option<String>,
+    #[serde(default)]
     objects: Vec<LfsBatchObject>,
 }
 
@@ -154,22 +156,25 @@ pub async fn push_hf(
             .iter()
             .map(|(_, oid, size, _)| json!({ "oid": oid, "size": size }))
             .collect();
-        let batch_resp: LfsBatchResponse = http
+        let raw_batch_resp = http
             .post(&batch_url)
             .bearer_auth(&token)
             .header("Accept", "application/vnd.git-lfs+json")
             .header("Content-Type", "application/vnd.git-lfs+json")
             .json(&json!({
                 "operation": "upload",
-                "transfers": ["basic"],
+                "transfers": ["multipart", "basic"],
                 "objects": req_objects,
             }))
             .send()
-            .await?
-            .error_for_status()
-            .context("HF LFS batch request failed")?
-            .json()
             .await?;
+        if !raw_batch_resp.status().is_success() {
+            let st = raw_batch_resp.status();
+            let body = raw_batch_resp.text().await.unwrap_or_default();
+            bail!("HF LFS batch request failed (HTTP {st}): {body}");
+        }
+        let batch_resp: LfsBatchResponse = raw_batch_resp.json().await?;
+        let is_multipart = batch_resp.transfer.as_deref() == Some("multipart");
 
         for obj in batch_resp.objects {
             if let Some(actions) = obj.actions
@@ -179,22 +184,96 @@ pub async fn push_hf(
                     .iter()
                     .find(|(_, oid, _, _)| oid == &obj.oid)
                     .context("LFS response returned unknown oid")?;
-                info!(oid = %obj.oid, size, "uploading LFS blob to Hugging Face");
-                let file = tokio::fs::File::open(local_path).await?;
-                let mut put_req = http
-                    .put(&upload.href)
-                    .header("Content-Length", *size)
-                    .body(reqwest::Body::from(file));
-                for (k, v) in &upload.header {
-                    put_req = put_req.header(k, v);
+
+                if is_multipart || upload.header.contains_key("chunk_size") {
+                    let chunk_size: u64 = upload
+                        .header
+                        .get("chunk_size")
+                        .context("multipart LFS response missing chunk_size header")?
+                        .parse()
+                        .context("invalid chunk_size in multipart LFS header")?;
+                    let mut part_urls: Vec<(u64, String)> = upload
+                        .header
+                        .iter()
+                        .filter_map(|(k, v)| k.parse::<u64>().ok().map(|n| (n, v.clone())))
+                        .collect();
+                    part_urls.sort_by_key(|(n, _)| *n);
+                    info!(
+                        oid = %obj.oid,
+                        size,
+                        chunk_size,
+                        parts = part_urls.len(),
+                        "uploading multipart LFS blob to Hugging Face"
+                    );
+
+                    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                    let mut file = tokio::fs::File::open(local_path).await?;
+                    let mut completed_parts = Vec::with_capacity(part_urls.len());
+
+                    for (part_num, part_url) in part_urls {
+                        let offset = (part_num - 1) * chunk_size;
+                        let part_len = (*size).saturating_sub(offset).min(chunk_size) as usize;
+                        file.seek(std::io::SeekFrom::Start(offset)).await?;
+                        let mut buf = vec![0u8; part_len];
+                        file.read_exact(&mut buf).await?;
+
+                        let part_resp = http
+                            .put(&part_url)
+                            .header("Content-Length", part_len)
+                            .body(buf)
+                            .send()
+                            .await?;
+                        if !part_resp.status().is_success() {
+                            let st = part_resp.status();
+                            let body = part_resp.text().await.unwrap_or_default();
+                            bail!("LFS multipart PUT part {part_num} failed (HTTP {st}): {body}");
+                        }
+                        let etag = part_resp
+                            .headers()
+                            .get("etag")
+                            .and_then(|v| v.to_str().ok())
+                            .context("missing ETag header on multipart upload response")?
+                            .trim_matches('"')
+                            .to_string();
+                        completed_parts.push(json!({
+                            "partNumber": part_num,
+                            "etag": etag,
+                        }));
+                    }
+
+                    // Complete the multipart upload
+                    let complete_resp = http
+                        .post(&upload.href)
+                        .json(&json!({
+                            "oid": obj.oid,
+                            "parts": completed_parts,
+                        }))
+                        .send()
+                        .await?;
+                    if !complete_resp.status().is_success() {
+                        let st = complete_resp.status();
+                        let body = complete_resp.text().await.unwrap_or_default();
+                        bail!("LFS multipart completion failed (HTTP {st}): {body}");
+                    }
+                    blobs_uploaded += 1;
+                } else {
+                    info!(oid = %obj.oid, size, "uploading LFS blob to Hugging Face");
+                    let file = tokio::fs::File::open(local_path).await?;
+                    let mut put_req = http
+                        .put(&upload.href)
+                        .header("Content-Length", *size)
+                        .body(reqwest::Body::from(file));
+                    for (k, v) in &upload.header {
+                        put_req = put_req.header(k, v);
+                    }
+                    let put_resp = put_req.send().await?;
+                    if !put_resp.status().is_success() {
+                        let st = put_resp.status();
+                        let body = put_resp.text().await.unwrap_or_default();
+                        bail!("LFS blob PUT failed (HTTP {st}): {body}");
+                    }
+                    blobs_uploaded += 1;
                 }
-                let put_resp = put_req.send().await?;
-                if !put_resp.status().is_success() {
-                    let st = put_resp.status();
-                    let body = put_resp.text().await.unwrap_or_default();
-                    bail!("LFS blob PUT failed (HTTP {st}): {body}");
-                }
-                blobs_uploaded += 1;
 
                 if let Some(verify) = actions.verify {
                     let mut vreq = http.post(&verify.href).json(&json!({
