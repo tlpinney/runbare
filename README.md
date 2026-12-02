@@ -26,17 +26,20 @@ bare service status
 ### 3. Pull & chat with a bare-metal model image
 
 ```bash
-# Pull a prebuilt multi-arch image from Hugging Face
-bare pull hf://tlpinney/runbare-qwen3-4b
+# Pull a prebuilt multi-arch image (short alias `qwen3-4b` -> `hf://tlpinney/runbare-qwen3-4b`)
+bare pull qwen3-4b
 
 # One-shot streaming prompt (auto-boots the micro-VM on first request)
-bare chat hf://tlpinney/runbare-qwen3-4b "Explain how an OS-less micro-VM boots"
+bare chat qwen3-4b "Explain how an OS-less micro-VM boots"
 
 # Or start an interactive multi-turn chat REPL
-bare chat hf://tlpinney/runbare-qwen3-4b
+bare chat qwen3-4b
 ```
 
-Any OpenAI-compatible client (such as `pi`, Open WebUI, or `curl`) can also talk directly to `http://127.0.0.1:8080/v1/chat/completions` with `"model": "hf://tlpinney/runbare-qwen3-4b"`.
+`bared` exposes:
+- **OpenAI API:** `http://127.0.0.1:8080/v1/chat/completions` & `/v1/models` (works with `pi`, Cursor, Open WebUI, etc.)
+- **Anthropic Messages API:** `http://127.0.0.1:8080/v1/messages` (works with Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=runbare claude`)
+- **Prometheus metrics:** `http://127.0.0.1:8080/metrics`
 
 Manage running micro-VMs and cached images:
 

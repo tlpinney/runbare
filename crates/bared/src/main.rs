@@ -1,3 +1,4 @@
+mod anthropic;
 mod metrics;
 mod proxy;
 mod supervisor;
@@ -154,6 +155,7 @@ async fn main() -> Result<()> {
             store: Arc::clone(&store),
             supervisor: Arc::clone(&supervisor),
             metrics: metrics.clone(),
+            openai_listen: Some(addr.clone()),
             http: reqwest::Client::new(),
         };
         let proxy_app = openai_router(proxy_state);

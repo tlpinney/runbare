@@ -32,9 +32,19 @@ pub enum ImageRef {
     Local { name: String, tag: String },
 }
 
+/// Resolve short user-friendly model aliases (e.g. `qwen3-4b`, `qwen3:4b`)
+/// to their canonical `hf://` image references.
+pub fn resolve_alias(raw: &str) -> &str {
+    match raw.trim() {
+        "qwen3-4b" | "qwen3:4b" | "runbare-qwen3-4b" => "hf://tlpinney/runbare-qwen3-4b",
+        "qwen3-8b" | "qwen3:8b" | "runbare-qwen3-8b" => "hf://tlpinney/runbare-qwen3-8b",
+        other => other,
+    }
+}
+
 impl ImageRef {
     pub fn parse(raw: &str) -> Result<Self, RefError> {
-        let s = raw.trim();
+        let s = resolve_alias(raw);
         if s.is_empty() {
             return Err(RefError::Empty);
         }
@@ -174,5 +184,16 @@ mod tests {
                 tag: "q4m3-eagle".into(),
             }
         );
+    }
+
+    #[test]
+    fn resolves_short_aliases() {
+        assert_eq!(resolve_alias("qwen3-4b"), "hf://tlpinney/runbare-qwen3-4b");
+        assert_eq!(resolve_alias("qwen3:4b"), "hf://tlpinney/runbare-qwen3-4b");
+        assert_eq!(
+            ImageRef::parse("qwen3-4b").unwrap().canonical(),
+            "hf://tlpinney/runbare-qwen3-4b"
+        );
+        assert_eq!(resolve_alias("local/custom:v1"), "local/custom:v1");
     }
 }

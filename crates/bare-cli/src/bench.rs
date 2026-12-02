@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use bare_spec::{StatsResponse, VmInstance, VmStatus};
+use bare_spec::{StatsResponse, VmInstance, VmStatus, resolve_alias};
 use clap::Args;
 use futures_util::StreamExt;
 use hyper::Method;
@@ -215,6 +215,7 @@ pub async fn run(
         }
     }
 
+    let canonical_model = resolve_alias(&args.model).to_string();
     let vm_rss_bytes = if using_bared {
         uds_json::<(), StatsResponse>(sock, Method::GET, "/v1/stats", None)
             .await
@@ -222,7 +223,10 @@ pub async fn run(
             .and_then(|s| {
                 s.vms
                     .into_iter()
-                    .find(|v| v.vm.image_ref == args.model && v.vm.status == VmStatus::Running)
+                    .find(|v| {
+                        (v.vm.image_ref == args.model || v.vm.image_ref == canonical_model)
+                            && v.vm.status == VmStatus::Running
+                    })
                     .map(|v| v.rss_bytes)
                     .filter(|&b| b > 0)
             })

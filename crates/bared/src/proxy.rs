@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use bare_spec::{ErrorResponse, RunRequest};
+use bare_spec::{ErrorResponse, Platform, RunRequest, VmInstance, VmStatus, resolve_alias};
 use bare_store::Store;
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
@@ -18,7 +18,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-use crate::metrics::MetricsRegistry;
+use crate::anthropic;
+use crate::metrics::{MetricsRegistry, render_prometheus};
 use crate::supervisor::ShimSupervisor;
 
 #[derive(Clone)]
@@ -26,14 +27,116 @@ pub struct ProxyState {
     pub store: Arc<Store>,
     pub supervisor: Arc<ShimSupervisor>,
     pub metrics: MetricsRegistry,
+    pub openai_listen: Option<String>,
     pub http: Client,
 }
 
 pub fn openai_router(state: ProxyState) -> Router {
     Router::new()
+        .route("/metrics", get(prometheus_metrics))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic::messages))
         .with_state(state)
+}
+
+async fn prometheus_metrics(State(state): State<ProxyState>) -> impl IntoResponse {
+    let vms = state.supervisor.list().await;
+    let snap = state.metrics.snapshot(
+        vms,
+        env!("CARGO_PKG_VERSION").into(),
+        Platform::current(),
+        state.openai_listen.clone(),
+    );
+    let body = render_prometheus(&snap);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// Resolve a user-supplied model name (alias, exact ref, unique substring match,
+/// or optional `claude-*` fallback to a running/pulled VM for Claude Code).
+pub(crate) async fn resolve_model_for_proxy(
+    state: &ProxyState,
+    raw: &str,
+    allow_claude_fallback: bool,
+) -> String {
+    let trimmed = raw.trim();
+    let aliased = resolve_alias(trimmed);
+    if aliased != trimmed {
+        return aliased.to_string();
+    }
+
+    if let Ok(images) = state.store.list_images() {
+        // 1. Exact match
+        if images.iter().any(|i| i.reference == trimmed) {
+            return trimmed.to_string();
+        }
+        // 2. Unique case-insensitive substring match
+        let lower = trimmed.to_ascii_lowercase();
+        let matches: Vec<&str> = images
+            .iter()
+            .filter(|i| i.reference.to_ascii_lowercase().contains(&lower))
+            .map(|i| i.reference.as_str())
+            .collect();
+        if matches.len() == 1 {
+            return matches[0].to_string();
+        }
+        // 3. For Anthropic clients (e.g. Claude Code) sending `claude-*`, route to
+        //    an already-running VM or the first pulled local image.
+        if allow_claude_fallback && lower.starts_with("claude-") {
+            let running = state.supervisor.list().await;
+            if let Some(vm) = running.into_iter().find(|v| v.status == VmStatus::Running) {
+                info!(requested = %trimmed, resolved = %vm.image_ref, "routing claude-* request to running VM");
+                return vm.image_ref;
+            }
+            if let Some(first) = images.first() {
+                info!(requested = %trimmed, resolved = %first.reference, "routing claude-* request to local image");
+                return first.reference.clone();
+            }
+        }
+    }
+
+    trimmed.to_string()
+}
+
+pub(crate) async fn ensure_vm_running(
+    state: &ProxyState,
+    resolved_model: &str,
+) -> Result<VmInstance, (StatusCode, String)> {
+    if let Some(vm) = state.supervisor.find_running_for_model(resolved_model).await {
+        return Ok(vm);
+    }
+
+    info!(model = %resolved_model, "scale-to-zero: auto-booting VM shim for model");
+    let req = RunRequest {
+        reference: resolved_model.to_string(),
+        name: None,
+        shim_path: None,
+        port: None,
+        ctx_len: None,
+        use_q4: None,
+        use_eagle: None,
+        kv_q8: None,
+    };
+    match state.supervisor.run(&req).await {
+        Ok(vm) => {
+            if let Err(e) = wait_for_tcp(&vm.endpoint, Duration::from_secs(10)).await {
+                warn!(model = %resolved_model, error = %e, "shim did not become ready in time");
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("VM shim failed to become ready: {e}"),
+                ));
+            }
+            Ok(vm)
+        }
+        Err(e) => Err((
+            StatusCode::NOT_FOUND,
+            format!("failed to start model '{resolved_model}': {e}"),
+        )),
+    }
 }
 
 async fn list_models(State(state): State<ProxyState>) -> impl IntoResponse {
@@ -75,54 +178,24 @@ async fn chat_completions(
             .into_response();
     }
 
+    let resolved_model = resolve_model_for_proxy(&state, &model, false).await;
     let started = Instant::now();
 
     // Find running VM, or auto-boot (scale-to-zero) if pulled in local CAS
-    let vm = match state.supervisor.find_running_for_model(&model).await {
-        Some(vm) => vm,
-        None => {
-            info!(%model, "scale-to-zero: auto-booting VM shim for model");
-            let req = RunRequest {
-                reference: model.clone(),
-                name: None,
-                shim_path: None,
-                port: None,
-                ctx_len: None,
-                use_q4: None,
-                use_eagle: None,
-                kv_q8: None,
-            };
-            match state.supervisor.run(&req).await {
-                Ok(vm) => {
-                    if let Err(e) = wait_for_tcp(&vm.endpoint, Duration::from_secs(10)).await {
-                        warn!(%model, error = %e, "shim did not become ready in time");
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(ErrorResponse {
-                                error: format!("VM shim failed to become ready: {e}"),
-                            }),
-                        )
-                            .into_response();
-                    }
-                    vm
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: format!("failed to start model '{model}': {e}"),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
+    let vm = match ensure_vm_running(&state, &resolved_model).await {
+        Ok(vm) => vm,
+        Err((status, msg)) => {
+            return (status, Json(ErrorResponse { error: msg })).into_response();
         }
     };
 
     state.metrics.on_request_start(&vm.id);
 
+    let mut upstream_payload = payload;
+    upstream_payload["model"] = json!(resolved_model);
+
     let upstream_url = format!("{}/v1/chat/completions", vm.endpoint);
-    let mut req = state.http.post(&upstream_url).json(&payload);
+    let mut req = state.http.post(&upstream_url).json(&upstream_payload);
     if let Some(auth) = headers.get("authorization") {
         req = req.header("authorization", auth);
     }
