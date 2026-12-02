@@ -181,6 +181,28 @@ pub struct StatsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PullEvent {
+    Status {
+        message: String,
+    },
+    Layer {
+        label: String,
+        digest: String,
+        downloaded: u64,
+        total: u64,
+        cached: bool,
+        done: bool,
+    },
+    Complete {
+        image: ImageRecord,
+    },
+    Error {
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorResponse {
     pub error: String,

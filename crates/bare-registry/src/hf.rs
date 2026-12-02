@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use bare_spec::{
-    Descriptor, ImageIndex, ImageManifest, ImageRecord, Platform, VmConfig, annotations,
+    Descriptor, ImageIndex, ImageManifest, ImageRecord, Platform, PullEvent, VmConfig, annotations,
     media_types, roles,
 };
 use bare_store::Store;
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tracing::info;
 
-use crate::stream_response_to_cas;
+use crate::{ProgressTx, emit, stream_response_to_cas};
 
 #[derive(Debug, Deserialize)]
 struct HfTreeEntry {
@@ -70,6 +70,7 @@ pub async fn pull_hf(
     target_platform: &Platform,
     local_kernel_path: Option<&Path>,
     model_arch_override: Option<&str>,
+    progress: Option<&ProgressTx>,
 ) -> Result<ImageRecord> {
     let tree_url = format!("https://huggingface.co/api/models/{repo_id}/tree/{revision}");
     info!(%repo_id, %revision, "querying Hugging Face repo tree");
@@ -84,8 +85,16 @@ pub async fn pull_hf(
 
     // Mode A: Native `runbare` multi-arch repo (`runbare-index.json` or `runbare-manifest.json`).
     if entries.iter().any(|e| e.path == "runbare-index.json") {
-        return pull_native_hf_index(http, store, canonical_ref, repo_id, revision, target_platform)
-            .await;
+        return pull_native_hf_index(
+            http,
+            store,
+            canonical_ref,
+            repo_id,
+            revision,
+            target_platform,
+            progress,
+        )
+        .await;
     }
     if entries.iter().any(|e| e.path == "runbare-manifest.json") {
         return pull_native_hf_manifest(
@@ -95,6 +104,7 @@ pub async fn pull_hf(
             repo_id,
             revision,
             "runbare-manifest.json",
+            progress,
         )
         .await;
     }
@@ -126,6 +136,17 @@ pub async fn pull_hf(
         && store.has_blob(dig)
     {
         info!(file = %selected.path, digest = %dig, "using cached weights blob");
+        emit(
+            progress,
+            PullEvent::Layer {
+                label: selected.path.clone(),
+                digest: dig.clone(),
+                downloaded: expected_size,
+                total: expected_size,
+                cached: true,
+                done: true,
+            },
+        );
         (dig.clone(), expected_size)
     } else {
         let dl_url = format!(
@@ -134,8 +155,15 @@ pub async fn pull_hf(
         );
         info!(file = %selected.path, size = expected_size, "downloading GGUF from Hugging Face");
         let resp = hf_auth_header(http.get(&dl_url)).send().await?;
-        let (digest, size, _) =
-            stream_response_to_cas(resp, store, expected_digest.as_deref()).await?;
+        let (digest, size, _) = stream_response_to_cas(
+            resp,
+            store,
+            expected_digest.as_deref(),
+            &selected.path,
+            Some(expected_size),
+            progress,
+        )
+        .await?;
         (digest, size)
     };
 
@@ -207,6 +235,7 @@ async fn pull_native_hf_index(
     repo_id: &str,
     revision: &str,
     target_platform: &Platform,
+    progress: Option<&ProgressTx>,
 ) -> Result<ImageRecord> {
     let url = format!("https://huggingface.co/{repo_id}/resolve/{revision}/runbare-index.json");
     let index: ImageIndex = hf_auth_header(http.get(&url))
@@ -223,7 +252,16 @@ async fn pull_native_hf_index(
         .filename()
         .with_context(|| format!("index entry {} missing filename annotation", desc.digest))?;
 
-    pull_native_hf_manifest(http, store, canonical_ref, repo_id, revision, manifest_file).await
+    pull_native_hf_manifest(
+        http,
+        store,
+        canonical_ref,
+        repo_id,
+        revision,
+        manifest_file,
+        progress,
+    )
+    .await
 }
 
 async fn pull_native_hf_manifest(
@@ -233,6 +271,7 @@ async fn pull_native_hf_manifest(
     repo_id: &str,
     revision: &str,
     manifest_file: &str,
+    progress: Option<&ProgressTx>,
 ) -> Result<ImageRecord> {
     let url = format!("https://huggingface.co/{repo_id}/resolve/{revision}/{manifest_file}");
     let manifest: ImageManifest = hf_auth_header(http.get(&url))
@@ -250,12 +289,36 @@ async fn pull_native_hf_manifest(
             .unwrap_or("runbare-config.json");
         let cfg_url = format!("https://huggingface.co/{repo_id}/resolve/{revision}/{cfg_file}");
         let resp = hf_auth_header(http.get(&cfg_url)).send().await?;
-        stream_response_to_cas(resp, store, Some(&manifest.config.digest)).await?;
+        stream_response_to_cas(
+            resp,
+            store,
+            Some(&manifest.config.digest),
+            "config",
+            Some(manifest.config.size),
+            progress,
+        )
+        .await?;
     }
 
     // Download each layer blob
     for layer in &manifest.layers {
+        let label = layer
+            .role()
+            .map(ToOwned::to_owned)
+            .or_else(|| layer.filename().map(ToOwned::to_owned))
+            .unwrap_or_else(|| layer.digest.chars().take(19).collect());
         if store.has_blob(&layer.digest) {
+            emit(
+                progress,
+                PullEvent::Layer {
+                    label,
+                    digest: layer.digest.clone(),
+                    downloaded: layer.size,
+                    total: layer.size,
+                    cached: true,
+                    done: true,
+                },
+            );
             continue;
         }
         let filename = layer
@@ -264,7 +327,15 @@ async fn pull_native_hf_manifest(
         let layer_url = format!("https://huggingface.co/{repo_id}/resolve/{revision}/{filename}");
         info!(%filename, digest = %layer.digest, "downloading layer from Hugging Face");
         let resp = hf_auth_header(http.get(&layer_url)).send().await?;
-        stream_response_to_cas(resp, store, Some(&layer.digest)).await?;
+        stream_response_to_cas(
+            resp,
+            store,
+            Some(&layer.digest),
+            &label,
+            Some(layer.size),
+            progress,
+        )
+        .await?;
     }
 
     let config: VmConfig = store.read_json(&manifest.config.digest)?;

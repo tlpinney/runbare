@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, bail};
-use bare_spec::{ImageIndex, ImageManifest, ImageRecord, Platform, VmConfig, media_types};
+use bare_spec::{
+    ImageIndex, ImageManifest, ImageRecord, Platform, PullEvent, VmConfig, media_types,
+};
 use bare_store::Store;
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 use tracing::info;
 
-use crate::stream_response_to_cas;
+use crate::{ProgressTx, emit, stream_response_to_cas};
 
 #[derive(Debug, Deserialize)]
 struct BearerTokenResponse {
@@ -16,6 +18,7 @@ struct BearerTokenResponse {
 }
 
 /// Pull an OCI-compatible bare-metal VM image (supporting multi-arch OCI Image Indexes).
+#[allow(clippy::too_many_arguments)]
 pub async fn pull_oci(
     http: &Client,
     store: &Store,
@@ -24,6 +27,7 @@ pub async fn pull_oci(
     repository: &str,
     reference: &str,
     target_platform: &Platform,
+    progress: Option<&ProgressTx>,
 ) -> Result<ImageRecord> {
     let accept = format!(
         "{}, {}",
@@ -80,18 +84,50 @@ pub async fn pull_oci(
             manifest.config.digest
         );
         let (_, resp) = get_with_bearer(http, &cfg_url, None, token.as_deref()).await?;
-        stream_response_to_cas(resp, store, Some(&manifest.config.digest)).await?;
+        stream_response_to_cas(
+            resp,
+            store,
+            Some(&manifest.config.digest),
+            "config",
+            Some(manifest.config.size),
+            progress,
+        )
+        .await?;
     }
 
     // Fetch layer blobs
     for layer in &manifest.layers {
+        let label = layer
+            .role()
+            .map(ToOwned::to_owned)
+            .or_else(|| layer.filename().map(ToOwned::to_owned))
+            .unwrap_or_else(|| layer.digest.chars().take(19).collect());
         if store.has_blob(&layer.digest) {
+            emit(
+                progress,
+                PullEvent::Layer {
+                    label,
+                    digest: layer.digest.clone(),
+                    downloaded: layer.size,
+                    total: layer.size,
+                    cached: true,
+                    done: true,
+                },
+            );
             continue;
         }
         let blob_url = format!("{scheme}://{registry}/v2/{repository}/blobs/{}", layer.digest);
         info!(digest = %layer.digest, size = layer.size, "downloading OCI layer blob");
         let (_, resp) = get_with_bearer(http, &blob_url, None, token.as_deref()).await?;
-        stream_response_to_cas(resp, store, Some(&layer.digest)).await?;
+        stream_response_to_cas(
+            resp,
+            store,
+            Some(&layer.digest),
+            &label,
+            Some(layer.size),
+            progress,
+        )
+        .await?;
     }
 
     let config: VmConfig = store.read_json(&manifest.config.digest)?;

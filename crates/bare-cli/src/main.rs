@@ -5,8 +5,8 @@ mod top;
 
 use anyhow::{Context, Result, bail};
 use bare_spec::{
-    ErrorResponse, HealthResponse, ImageRecord, ImportRequest, LogsResponse, Platform, PullRequest,
-    PushRequest, PushResponse, RunRequest, VmConfig, VmInstance,
+    ErrorResponse, HealthResponse, ImageRecord, ImportRequest, LogsResponse, Platform, PullEvent,
+    PullRequest, PushRequest, PushResponse, RunRequest, VmConfig, VmInstance,
 };
 use bare_store::Store;
 use bytes::Bytes;
@@ -202,8 +202,7 @@ async fn main() -> Result<()> {
                 kernel_path: kernel.map(canonicalize_or_keep),
                 model_arch: arch,
             };
-            let rec: ImageRecord =
-                uds_json(&sock, Method::POST, "/v1/images/pull", Some(&req)).await?;
+            let rec = pull_with_progress(&sock, &req).await?;
             println!(
                 "pulled {} ({}, {}, {})",
                 rec.reference,
@@ -497,6 +496,167 @@ async fn uds_stream_stdout(sock: &Path, path: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn pull_with_progress(sock: &Path, req_body: &PullRequest) -> Result<ImageRecord> {
+    use std::collections::HashMap;
+    use std::io::{IsTerminal, Write};
+    use std::time::Instant;
+
+    let stream = UnixStream::connect(sock).await.with_context(|| {
+        format!(
+            "could not connect to bared at {} (is `bared` running?)",
+            sock.display()
+        )
+    })?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let payload = Bytes::from(serde_json::to_vec(req_body)?);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/images/pull?stream=true")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Full::new(payload))?;
+
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let mut body = resp.into_body();
+    if !status.is_success() {
+        let bytes = body.collect().await?.to_bytes();
+        if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes) {
+            bail!("bared error ({status}): {}", err.error);
+        }
+        bail!("bared error ({status}): {}", String::from_utf8_lossy(&bytes));
+    }
+
+    let tty = std::io::stderr().is_terminal();
+    let mut stderr = std::io::stderr();
+    let mut buf = String::new();
+    let mut starts: HashMap<String, Instant> = HashMap::new();
+    let mut completed: Option<ImageRecord> = None;
+
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        buf.push_str(&String::from_utf8_lossy(data));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim().to_string();
+            buf.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<PullEvent>(&line) else {
+                continue;
+            };
+            match ev {
+                PullEvent::Status { message } => {
+                    if tty {
+                        let _ = writeln!(stderr, "\x1b[2m{message}\x1b[0m");
+                    } else {
+                        let _ = writeln!(stderr, "{message}");
+                    }
+                }
+                PullEvent::Layer {
+                    label,
+                    digest: _,
+                    downloaded,
+                    total,
+                    cached,
+                    done,
+                } => {
+                    let started = *starts.entry(label.clone()).or_insert_with(Instant::now);
+                    if cached {
+                        if tty {
+                            let _ = writeln!(
+                                stderr,
+                                "  \x1b[32m✓\x1b[0m {:<12} {:>9} \x1b[2m(cached)\x1b[0m",
+                                label,
+                                human_bytes(total)
+                            );
+                        } else {
+                            let _ = writeln!(
+                                stderr,
+                                "  ✓ {:<12} {:>9} (cached)",
+                                label,
+                                human_bytes(total)
+                            );
+                        }
+                    } else if done {
+                        let secs = started.elapsed().as_secs_f64().max(0.001);
+                        let mb_s = (downloaded as f64) / (1024.0 * 1024.0) / secs;
+                        if tty {
+                            let _ = writeln!(
+                                stderr,
+                                "\r\x1b[2K  \x1b[32m✓\x1b[0m {:<12} {:>9} \x1b[2m({mb_s:.1} MB/s)\x1b[0m",
+                                label,
+                                human_bytes(downloaded)
+                            );
+                        } else {
+                            let _ = writeln!(
+                                stderr,
+                                "  ✓ {:<12} {:>9} ({mb_s:.1} MB/s)",
+                                label,
+                                human_bytes(downloaded)
+                            );
+                        }
+                    } else if tty {
+                        let bar = render_bar(downloaded, total, 24);
+                        let secs = started.elapsed().as_secs_f64().max(0.05);
+                        let rate = (downloaded as f64) / secs;
+                        let mb_s = rate / (1024.0 * 1024.0);
+                        let pct = if total > 0 {
+                            ((downloaded as f64 / total as f64) * 100.0).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        let eta = if total > downloaded && rate > 1.0 {
+                            let rem = ((total - downloaded) as f64 / rate) as u64;
+                            format!("ETA {}s", rem)
+                        } else {
+                            String::new()
+                        };
+                        let _ = write!(
+                            stderr,
+                            "\r\x1b[2K  {:<12} [{}] {:>3.0}%  {} / {}  {mb_s:>5.1} MB/s  {eta}",
+                            label,
+                            bar,
+                            pct,
+                            human_bytes(downloaded),
+                            human_bytes(total),
+                        );
+                        let _ = stderr.flush();
+                    }
+                }
+                PullEvent::Complete { image } => {
+                    completed = Some(image);
+                }
+                PullEvent::Error { error } => {
+                    if tty {
+                        let _ = writeln!(stderr);
+                    }
+                    bail!("{error}");
+                }
+            }
+        }
+    }
+
+    completed.context("pull stream ended without completion event")
+}
+
+fn render_bar(done: u64, total: u64, width: usize) -> String {
+    if total == 0 {
+        return "░".repeat(width);
+    }
+    let filled = (((done as f64 / total as f64).clamp(0.0, 1.0)) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
 }
 
 pub(crate) async fn uds_json<B: Serialize, T: DeserializeOwned>(

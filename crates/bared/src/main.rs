@@ -13,8 +13,8 @@ use axum::{
 };
 use bare_registry::RegistryClient;
 use bare_spec::{
-    ErrorResponse, HealthResponse, ImportRequest, LogsResponse, Platform, PullRequest, PushRequest,
-    RunRequest,
+    ErrorResponse, HealthResponse, ImportRequest, LogsResponse, Platform, PullEvent, PullRequest,
+    PushRequest, RunRequest,
 };
 use bare_store::Store;
 use bytes::Bytes;
@@ -208,11 +208,53 @@ async fn list_images(State(s): State<AppState>) -> Response {
     }
 }
 
-async fn pull_image(State(s): State<AppState>, Json(req): Json<PullRequest>) -> Response {
-    match s.registry.pull(&s.store, &req).await {
-        Ok(rec) => Json(rec).into_response(),
-        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+#[derive(Deserialize, Default)]
+struct PullQuery {
+    #[serde(default)]
+    stream: bool,
+}
+
+async fn pull_image(
+    State(s): State<AppState>,
+    Query(q): Query<PullQuery>,
+    Json(req): Json<PullRequest>,
+) -> Response {
+    if !q.stream {
+        return match s.registry.pull(&s.store, &req).await {
+            Ok(rec) => Json(rec).into_response(),
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+        };
     }
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PullEvent>();
+    let registry = Arc::clone(&s.registry);
+    let store = Arc::clone(&s.store);
+    tokio::spawn(async move {
+        let res = registry.pull_with_progress(&store, &req, Some(tx.clone())).await;
+        match res {
+            Ok(image) => {
+                let _ = tx.send(PullEvent::Complete { image });
+            }
+            Err(e) => {
+                let _ = tx.send(PullEvent::Error {
+                    error: format!("{e:#}"),
+                });
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let ev = rx.recv().await?;
+        let mut line = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        Some((Ok::<Bytes, std::io::Error>(Bytes::from(line)), rx))
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from_stream(stream))
+        .unwrap()
 }
 
 async fn push_image(State(s): State<AppState>, Json(req): Json<PushRequest>) -> Response {
