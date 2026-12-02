@@ -1,3 +1,4 @@
+mod metrics;
 mod proxy;
 mod supervisor;
 
@@ -22,6 +23,7 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, UnixListener};
 use tracing::info;
 
+use crate::metrics::MetricsRegistry;
 use crate::proxy::{ProxyState, openai_router};
 use crate::supervisor::ShimSupervisor;
 
@@ -50,6 +52,7 @@ struct AppState {
     store: Arc<Store>,
     registry: Arc<RegistryClient>,
     supervisor: Arc<ShimSupervisor>,
+    metrics: MetricsRegistry,
     openai_listen: Option<String>,
 }
 
@@ -73,6 +76,8 @@ async fn main() -> Result<()> {
 
     let registry = Arc::new(RegistryClient::new()?);
     let supervisor = Arc::new(ShimSupervisor::new(Arc::clone(&store), args.default_shim));
+    let metrics = MetricsRegistry::new();
+    metrics.spawn_sampler();
     let openai_listen = if args.openai_listen.is_empty() {
         None
     } else {
@@ -83,11 +88,13 @@ async fn main() -> Result<()> {
         store: Arc::clone(&store),
         registry,
         supervisor: Arc::clone(&supervisor),
+        metrics: metrics.clone(),
         openai_listen: openai_listen.clone(),
     };
 
     let control_app = Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/stats", get(stats))
         .route("/v1/images", get(list_images).delete(delete_image))
         .route("/v1/images/pull", post(pull_image))
         .route("/v1/images/push", post(push_image))
@@ -110,6 +117,7 @@ async fn main() -> Result<()> {
         let proxy_state = ProxyState {
             store: Arc::clone(&store),
             supervisor: Arc::clone(&supervisor),
+            metrics: metrics.clone(),
             http: reqwest::Client::new(),
         };
         let proxy_app = openai_router(proxy_state);
@@ -144,6 +152,17 @@ async fn health(State(s): State<AppState>) -> impl IntoResponse {
         data_dir: s.store.root().to_path_buf(),
         openai_listen: s.openai_listen.clone(),
     })
+}
+
+async fn stats(State(s): State<AppState>) -> impl IntoResponse {
+    let vms = s.supervisor.list().await;
+    let snap = s.metrics.snapshot(
+        vms,
+        env!("CARGO_PKG_VERSION").into(),
+        Platform::current(),
+        s.openai_listen.clone(),
+    );
+    Json(snap)
 }
 
 async fn list_images(State(s): State<AppState>) -> Response {

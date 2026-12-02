@@ -1,5 +1,6 @@
 mod chat;
 mod service;
+mod top;
 
 use anyhow::{Context, Result, bail};
 use bare_spec::{
@@ -147,6 +148,9 @@ enum Commands {
 
     /// Stream a chat prompt (or interactive REPL) against a bare-metal micro-VM
     Chat(chat::ChatArgs),
+
+    /// Live TUI dashboard for running bare-metal micro-VMs (btop-style)
+    Top(top::TopArgs),
 
     /// Manage bared as a background user service (launchd on macOS, systemd on Linux)
     Service {
@@ -361,6 +365,9 @@ async fn main() -> Result<()> {
                 None
             };
             chat::run(args, discovered).await?;
+        }
+        Commands::Top(args) => {
+            top::run(args, &sock).await?;
         }
         Commands::Service { action } => {
             service::handle(action, &sock).await?;

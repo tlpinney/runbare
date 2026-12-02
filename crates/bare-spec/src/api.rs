@@ -137,6 +137,47 @@ pub struct LogsResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HostStats {
+    pub total_mem_bytes: u64,
+    pub used_mem_bytes: u64,
+    pub cpu_count: usize,
+    pub load_avg_1m: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmStats {
+    pub vm: VmInstance,
+    pub uptime_secs: u64,
+    pub rss_bytes: u64,
+    pub cpu_percent: f32,
+    pub active_streams: u32,
+    pub total_requests: u64,
+    pub total_tokens: u64,
+    pub last_ttft_ms: Option<f64>,
+    pub current_tok_s: f64,
+    pub last_tok_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsResponse {
+    pub version: String,
+    pub platform: crate::Platform,
+    pub openai_listen: Option<String>,
+    pub uptime_secs: u64,
+    pub host: HostStats,
+    pub total_requests: u64,
+    pub active_streams: u32,
+    pub total_tokens: u64,
+    pub aggregate_tok_s: f64,
+    /// Recent aggregate tok/s samples (newest last) for sparkline rendering.
+    pub tok_s_history: Vec<u64>,
+    pub vms: Vec<VmStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ErrorResponse {
     pub error: String,
 }
