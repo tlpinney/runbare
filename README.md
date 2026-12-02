@@ -42,6 +42,7 @@ Manage running micro-VMs and cached images:
 
 ```bash
 bare top                  # live btop-style TUI dashboard (sparkline, RSS, TTFT, tok/s, logs)
+bare bench <model>        # reproducible TTFT, decode, and prefill benchmark (--markdown, --json, --url)
 bare ps                   # list running micro-VMs
 bare logs -f <vm-id>      # stream shim logs live (supports `-n <lines>`)
 bare stop <vm-id>         # stop a running micro-VM
@@ -110,7 +111,7 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/<user>/<repo>:v
 - `crates/bare-store` — SHA-256 Content-Addressable Store (CAS) and SQLite WAL metadata index.
 - `crates/bare-registry` — Hugging Face (`hf://`, LFS Batch + NDJSON Commit API) and OCI Distribution v2 (`oci://`) pull & multi-arch `--merge` push.
 - `crates/bared` — Daemon with Unix-socket control API, per-VM shim supervisor, and OpenAI HTTP/SSE scale-to-zero proxy.
-- `crates/bare-cli` — `bare` CLI (`info`, `pull`, `push`, `import`, `images`, `rmi`, `run`, `chat`, `top`, `ps`, `stop`, `rm`, `logs`, `service`).
+- `crates/bare-cli` — `bare` CLI (`info`, `pull`, `push`, `import`, `images`, `rmi`, `run`, `chat`, `top`, `bench`, `ps`, `stop`, `rm`, `logs`, `service`).
 - `crates/bare-shim-kvm` — Native Linux `/dev/kvm` bare-metal micro-VM shim (`kvm-ioctls`).
 
 ## License

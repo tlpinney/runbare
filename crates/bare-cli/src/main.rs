@@ -1,3 +1,4 @@
+mod bench;
 mod chat;
 mod service;
 mod top;
@@ -160,6 +161,9 @@ enum Commands {
 
     /// Live TUI dashboard for running bare-metal micro-VMs (btop-style)
     Top(top::TopArgs),
+
+    /// Run a reproducible TTFT, decode, and prefill benchmark
+    Bench(bench::BenchArgs),
 
     /// Manage bared as a background user service (launchd on macOS, systemd on Linux)
     Service {
@@ -393,6 +397,21 @@ async fn main() -> Result<()> {
         }
         Commands::Top(args) => {
             top::run(args, &sock).await?;
+        }
+        Commands::Bench(args) => {
+            let health = if args.url.is_none() {
+                uds_json::<(), HealthResponse>(&sock, Method::GET, "/v1/health", None)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let discovered_url = health
+                .as_ref()
+                .and_then(|h| h.openai_listen.as_ref())
+                .map(|addr| format!("http://{addr}"));
+            let discovered_platform = health.map(|h| h.platform.to_string());
+            bench::run(args, &sock, discovered_url, discovered_platform).await?;
         }
         Commands::Service { action } => {
             service::handle(action, &sock).await?;
