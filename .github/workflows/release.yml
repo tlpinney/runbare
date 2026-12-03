@@ -1,18 +1,82 @@
 name: Release
 
+# Builds release binaries for a version tag and attaches them to a draft GitHub release.
+# The maintainer then bundles/signs/notarizes macOS binaries and signs SHA256SUMS locally
+# with release/sign-release.sh; CI never holds signing keys or Apple credentials.
+# Workspace crates publish to crates.io only after maintainer approval of the `crates-io`
+# environment, using trusted publishing (short-lived OIDC token; no stored crates.io token).
+#
+# Run again manually from a tag:
+#   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+# Or publish crates only:
+#   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z -f only=publish
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing version tag to build, e.g. v0.1.7"
+        required: true
+      only:
+        description: "all: build, draft release (unless published), and publish crates; publish: only publish crates"
+        type: choice
+        options: [all, publish]
+        default: all
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      published: ${{ steps.release.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - id: version
+        name: Tag matches workspace Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG doesn't match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: release
+        name: Check if release is already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          draft="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
+          if [ "$draft" = "false" ]; then
+            echo "::notice::$TAG is already published; its release and assets are left as they are"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: release-${{ matrix.target }}
+    needs: check
+    if: github.event.inputs.only != 'publish' && needs.check.outputs.published != 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -28,10 +92,12 @@ jobs:
             bins: "bare bared bare-shim-kvm"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
       - name: Build release binaries
         run: cargo build --release --workspace
@@ -53,10 +119,13 @@ jobs:
             dist/runbare-${{ matrix.target }}.tar.gz
             dist/runbare-${{ matrix.target }}.tar.gz.sha256
 
-  publish-release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+  draft-release:
+    name: Draft GitHub Release
+    needs: [check, build]
+    if: github.event.inputs.only != 'publish' && needs.check.outputs.published != 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -66,12 +135,58 @@ jobs:
       - name: Combine SHA256SUMS
         run: cat artifacts/*.sha256 > artifacts/SHA256SUMS
 
-      - name: Create GitHub Release
+      - name: Create or update draft GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            artifacts/*.tar.gz artifacts/*.sha256 artifacts/SHA256SUMS \
-            --title "runbare ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release delete-asset "$TAG" SHA256SUMS.sig --repo "$REPO" --yes 2>/dev/null || true
+            gh release upload "$TAG" artifacts/*.tar.gz artifacts/*.sha256 artifacts/SHA256SUMS --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --verify-tag \
+              --draft \
+              artifacts/*.tar.gz artifacts/*.sha256 artifacts/SHA256SUMS \
+              --title "runbare $TAG" \
+              --generate-notes
+          fi
+          echo "Drafted $TAG; sign, notarize, and publish with: release/sign-release.sh $TAG"
+
+  publish:
+    name: Publish workspace crates to crates.io
+    needs: [check, build]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      - name: Publish workspace crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          for crate in bare-spec bare-store bare-registry bared bare-cli bare-shim-kvm; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' -A "runbare-release (github.com/tlpinney/runbare)" "https://crates.io/api/v1/crates/$crate/$VERSION")"
+            if [ "$code" = "200" ]; then
+              echo "::notice::$crate $VERSION is already on crates.io; skipping"
+              continue
+            fi
+            echo "Publishing $crate $VERSION..."
+            cargo publish -p "$crate"
+            sleep 15
+          done

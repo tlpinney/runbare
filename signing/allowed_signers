@@ -1,0 +1,4 @@
+# Keys trusted to sign runbare releases (their SHA256SUMS) and commits, for ssh-keygen -Y verify
+# and git verify-commit. The same keys are published as signing keys on GitHub.
+# Namespaces: runbare-release (releases) and git (signed commits and tags). Principal: tlpinney.
+tlpinney namespaces="runbare-release,git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFSZDt6uNCxuvSttHDBUcV1dctXJ1DBwYnQdbk19FfFP
