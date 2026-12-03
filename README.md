@@ -161,6 +161,14 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/<user>/<repo>:v
 - `crates/bare-cli` — `bare` CLI (`info`, `pull`, `push`, `import`, `images`, `rmi`, `run`, `chat`, `top`, `bench`, `ps`, `stop`, `rm`, `logs`, `service`).
 - `crates/bare-shim-kvm` — Native Linux `/dev/kvm` bare-metal micro-VM shim (`kvm-ioctls`).
 
+## Security & Transparency
+
+- **Signed macOS binaries:** All `darwin-arm64` release binaries (`bare`, `bared`, `bare-shim-hvf`, `bare-shim-inkling2`) are code-signed with an Apple **Developer ID Application** certificate (`--options runtime --timestamp`) and verified against `SHA256SUMS` during install/update.
+- **Open-source CLI, daemon & Linux KVM shim:** `bare`, `bared`, `bare-spec`, `bare-store`, `bare-registry`, and `bare-shim-kvm` are 100% open-source Rust (`MIT OR Apache-2.0`) and can be built from source with `cargo build --release --workspace`. The Apple Silicon Metal inference shims (`bare-shim-hvf`, `bare-shim-inkling2`) are currently distributed as prebuilt signed binaries inside the `darwin-arm64` release tarball.
+- **Localhost-only & unprivileged:** No `sudo` required. `bared` binds only `127.0.0.1:8080` (configurable or disableable via `--openai-listen ""`) and `~/.bared/bared.sock`. The Metal shims bind loopback-only ephemeral ports and make **zero outbound network requests** (all Hugging Face / OCI pulls happen in open-source `bared`).
+- **Zero-pickle model loading:** Model images are flat binary tensor files (`mmap`'d raw weights) + JSON `tokenizer.json` — no Python runtime and no `pickle` deserialization.
+- **No `curl | sh` required:** Prefer manual verification? Download any archive and `SHA256SUMS` directly from [GitHub Releases](https://github.com/tlpinney/runbare/releases), verify `shasum -a 256 -c`, and place `bare` in `~/.local/bin` and `bared` + shims in `~/.local/libexec/runbare/`.
+
 ## License
 
 Dual-licensed under either of:
