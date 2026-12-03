@@ -254,6 +254,14 @@ impl ShimSupervisor {
         // Architecture-specific shim lookup (e.g. `inkling2_loop` -> `bare-shim-inkling2`)
         if model_arch == "inkling2_loop" {
             let arch_shim = "bare-shim-inkling2";
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let sibling = dir.join(arch_shim);
+                if sibling.exists() {
+                    return Ok(sibling);
+                }
+            }
             if let Some(p) = &self.default_shim
                 && let Some(dir) = p.parent()
             {
@@ -277,6 +285,14 @@ impl ShimSupervisor {
             return Ok(p.clone());
         }
         let name = platform.default_shim_name();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(name);
+            if sibling.exists() {
+                return Ok(sibling);
+            }
+        }
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join(name);

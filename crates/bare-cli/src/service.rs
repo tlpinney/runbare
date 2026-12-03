@@ -60,17 +60,32 @@ fn resolve_bared_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
         }
         return Ok(fs::canonicalize(&p).unwrap_or(p));
     }
-    // 1. Sibling `bared` next to the running `bare` executable
+    // 1. ../libexec/runbare/bared relative to the running `bare` executable
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        if let Some(prefix) = dir.parent() {
+            let libexec = prefix.join("libexec").join("runbare").join("bared");
+            if libexec.exists() {
+                return Ok(libexec);
+            }
+        }
+        // 2. Sibling `bared` next to the running `bare` executable (dev / target/release)
         let sibling = dir.join("bared");
         if sibling.exists() {
             return Ok(sibling);
         }
     }
-    // 2. ~/.local/bin/bared
+    // 3. ~/.local/libexec/runbare/bared (standard non-PATH daemon location)
     if let Ok(home) = std::env::var("HOME") {
+        let libexec = PathBuf::from(&home)
+            .join(".local")
+            .join("libexec")
+            .join("runbare")
+            .join("bared");
+        if libexec.exists() {
+            return Ok(libexec);
+        }
         let local = PathBuf::from(home).join(".local").join("bin").join("bared");
         if local.exists() {
             return Ok(local);

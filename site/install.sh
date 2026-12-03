@@ -6,6 +6,7 @@ set -eu
 
 REPO="${RUNBARE_REPO:-tlpinney/runbare}"
 INSTALL_DIR="${RUNBARE_INSTALL_DIR:-$HOME/.local/bin}"
+LIBEXEC_DIR="${RUNBARE_LIBEXEC_DIR:-$(dirname "$INSTALL_DIR")/libexec/runbare}"
 VERSION="${RUNBARE_VERSION:-latest}"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -50,19 +51,24 @@ elif command -v sha256sum >/dev/null 2>&1; then
 fi
 
 tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$LIBEXEC_DIR"
+# Keep PATH clean: only `bare` lives in INSTALL_DIR; `bared` and shims live in LIBEXEC_DIR
 rm -f "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared" "${INSTALL_DIR}/bare-shim-kvm" "${INSTALL_DIR}/bare-shim-hvf" "${INSTALL_DIR}/bare-shim-inkling2"
-cp "${TMP_DIR}/runbare-${TARGET}/"* "$INSTALL_DIR/"
-chmod +x "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared"
-for shim in bare-shim-kvm bare-shim-hvf bare-shim-inkling2; do
-  if [ -f "${INSTALL_DIR}/${shim}" ]; then
-    chmod +x "${INSTALL_DIR}/${shim}"
+cp "${TMP_DIR}/runbare-${TARGET}/bare" "${INSTALL_DIR}/bare"
+chmod +x "${INSTALL_DIR}/bare"
+for helper in bared bare-shim-kvm bare-shim-hvf bare-shim-inkling2; do
+  if [ -f "${TMP_DIR}/runbare-${TARGET}/${helper}" ]; then
+    rm -f "${LIBEXEC_DIR}/${helper}"
+    cp "${TMP_DIR}/runbare-${TARGET}/${helper}" "${LIBEXEC_DIR}/${helper}"
+    chmod +x "${LIBEXEC_DIR}/${helper}"
   fi
 done
 
 echo ""
-echo "Installed runbare (${TARGET}) to ${INSTALL_DIR}:"
-ls -1 "${TMP_DIR}/runbare-${TARGET}/"
+echo "Installed runbare (${TARGET}):"
+echo "  CLI:     ${INSTALL_DIR}/bare"
+echo "  Runtime: ${LIBEXEC_DIR}/"
+ls -1 "${LIBEXEC_DIR}/"
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
