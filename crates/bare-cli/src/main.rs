@@ -7,7 +7,7 @@ mod top;
 use anyhow::{Context, Result, bail};
 use bare_spec::{
     ErrorResponse, HealthResponse, ImageRecord, ImportRequest, LogsResponse, Platform, PullEvent,
-    PullRequest, PushRequest, PushResponse, RunRequest, VmConfig, VmInstance,
+    PullRequest, PushRequest, PushResponse, RequestTrace, RunRequest, VmConfig, VmInstance,
 };
 use bare_store::Store;
 use bytes::Bytes;
@@ -190,6 +190,19 @@ enum Commands {
 
     /// Diagnose runbare health, misconfigurations, stale binaries, and zombie daemons/shims
     Doctor(doctor::DoctorArgs),
+
+    /// Inspect or live-tail per-request latency telemetry (boot, TTFT, prefill, decode, page faults)
+    Trace {
+        /// Follow new requests live (Ctrl+C to stop)
+        #[arg(short, long)]
+        follow: bool,
+        /// Number of recent traces to show
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Emit raw JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Show bare CLI and bared daemon versions
     Version,
@@ -524,6 +537,107 @@ async fn main() -> Result<()> {
         Commands::Doctor(args) => {
             doctor::run(args, &sock).await?;
         }
+        Commands::Trace {
+            follow,
+            limit,
+            json,
+        } => {
+            let mut last_id: Option<u64> = None;
+            let mut header_printed = false;
+
+            let print_trace = |t: &RequestTrace, header_printed: &mut bool| {
+                if json {
+                    if let Ok(s) = serde_json::to_string(t) {
+                        println!("{s}");
+                    }
+                    return;
+                }
+                if !*header_printed {
+                    println!(
+                        "{:<4} {:<8} {:<18} {:>7} {:>8} {:>14} {:>12} {:>11} {:>7}",
+                        "ID", "TIME", "MODEL", "BOOT", "TTFT", "PREFILL", "DECODE", "TOKENS", "MAJFLT"
+                    );
+                    *header_printed = true;
+                }
+                let short_model = t
+                    .model
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&t.model)
+                    .trim_start_matches("runbare-");
+                let time_s = t.timestamp.format("%H:%M:%S").to_string();
+                let boot_s = if t.cold_boot_ms >= 1000.0 {
+                    format!("{:.1}s", t.cold_boot_ms / 1000.0)
+                } else {
+                    format!("{:.0}ms", t.cold_boot_ms)
+                };
+                let ttft_s = match t.ttft_ms {
+                    Some(v) if v >= 1000.0 => format!("{:.2}s", v / 1000.0),
+                    Some(v) => format!("{:.0}ms", v),
+                    None => "-".into(),
+                };
+                let prefill_s = match (t.prefill_ms, t.prefill_tok_s) {
+                    (Some(ms), Some(tps)) if tps > 0.0 => format!("{:.0}ms({:.0}t/s)", ms, tps),
+                    (Some(ms), _) => format!("{:.0}ms", ms),
+                    _ => "-".into(),
+                };
+                let decode_s = match t.decode_tok_s {
+                    Some(tps) if tps > 0.0 => format!("{:.1} tok/s", tps),
+                    _ => "-".into(),
+                };
+                let toks_s = match t.prompt_tokens {
+                    Some(p) => format!("{p}->{}", t.completion_tokens),
+                    None => format!("{}", t.completion_tokens),
+                };
+                let majflt_s = match t.majflt {
+                    Some(n) if n > 0 => format!("{n}!"),
+                    Some(0) => "0".into(),
+                    _ => "-".into(),
+                };
+                println!(
+                    "{:<4} {:<8} {:<18} {:>7} {:>8} {:>14} {:>12} {:>11} {:>7}",
+                    t.id,
+                    time_s,
+                    truncate_str(short_model, 18),
+                    boot_s,
+                    ttft_s,
+                    prefill_s,
+                    decode_s,
+                    toks_s,
+                    majflt_s
+                );
+            };
+
+            let initial: Vec<RequestTrace> = uds_json(
+                &sock,
+                Method::GET,
+                &format!("/v1/traces?limit={limit}"),
+                None::<&()>,
+            )
+            .await?;
+            for t in &initial {
+                print_trace(t, &mut header_printed);
+                last_id = Some(t.id);
+            }
+            if !follow && initial.is_empty() && !json {
+                println!("No proxied requests recorded yet. Send a request or run `bare trace -f`.");
+            }
+            if follow {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    let path = match last_id {
+                        Some(id) => format!("/v1/traces?since={id}&limit=100"),
+                        None => "/v1/traces?limit=100".to_string(),
+                    };
+                    if let Ok(batch) = uds_json::<(), Vec<RequestTrace>>(&sock, Method::GET, &path, None).await {
+                        for t in &batch {
+                            print_trace(t, &mut header_printed);
+                            last_id = Some(t.id);
+                        }
+                    }
+                }
+            }
+        }
         Commands::Version => {
             println!("bare   v{}", env!("CARGO_PKG_VERSION"));
             match uds_json::<(), HealthResponse>(&sock, Method::GET, "/v1/health", None).await {
@@ -839,6 +953,16 @@ async fn pull_with_progress(sock: &Path, req_body: &PullRequest) -> Result<Image
     }
 
     completed.context("pull stream ended without completion event")
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn render_bar(done: u64, total: u64, width: usize) -> String {

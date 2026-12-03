@@ -1,10 +1,11 @@
-use bare_spec::{HostStats, Platform, StatsResponse, VmInstance, VmStats, VmStatus};
+use bare_spec::{HostStats, Platform, RequestTrace, StatsResponse, VmInstance, VmStats, VmStatus};
 use chrono::Utc;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HISTORY_LEN: usize = 120;
+const TRACE_CAP: usize = 200;
 const RATE_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -48,6 +49,8 @@ struct Inner {
     total_requests: u64,
     total_tokens: u64,
     tok_s_history: VecDeque<u64>,
+    next_trace_id: u64,
+    traces: VecDeque<RequestTrace>,
 }
 
 #[derive(Clone)]
@@ -69,7 +72,34 @@ impl MetricsRegistry {
                 total_requests: 0,
                 total_tokens: 0,
                 tok_s_history: hist,
+                next_trace_id: 1,
+                traces: VecDeque::with_capacity(TRACE_CAP),
             })),
+        }
+    }
+
+    pub fn record_trace(&self, mut trace: RequestTrace) -> u64 {
+        let mut g = self.inner.lock().unwrap();
+        let id = g.next_trace_id;
+        g.next_trace_id = g.next_trace_id.saturating_add(1);
+        trace.id = id;
+        if g.traces.len() >= TRACE_CAP {
+            g.traces.pop_front();
+        }
+        g.traces.push_back(trace);
+        id
+    }
+
+    pub fn traces(&self, since_id: Option<u64>, limit: usize) -> Vec<RequestTrace> {
+        let g = self.inner.lock().unwrap();
+        let filtered: Vec<RequestTrace> = match since_id {
+            Some(since) => g.traces.iter().filter(|t| t.id > since).cloned().collect(),
+            None => g.traces.iter().cloned().collect(),
+        };
+        if limit == 0 || filtered.len() <= limit {
+            filtered
+        } else {
+            filtered[filtered.len() - limit..].to_vec()
         }
     }
 

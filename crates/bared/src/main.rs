@@ -79,6 +79,10 @@ struct Args {
     /// Maximum concurrently loaded models (0 = unlimited; defaults to 1 in desktop mode, unlimited in server mode)
     #[arg(long)]
     max_loaded_models: Option<usize>,
+
+    /// Enable verbose debug logging (bared=debug, bare_registry=debug)
+    #[arg(long)]
+    debug: bool,
 }
 
 #[derive(Clone)]
@@ -94,14 +98,18 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+    let default_filter = if args.debug {
+        "bared=debug,bare_registry=debug"
+    } else {
+        "bared=info,bare_registry=info"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "bared=info,bare_registry=info".into()),
+                .unwrap_or_else(|_| default_filter.into()),
         )
         .init();
-
-    let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(Store::default_root);
     let store = Arc::new(Store::open(&data_dir)?);
     let socket_path = args.socket.unwrap_or_else(|| store.socket_path());
@@ -170,6 +178,7 @@ async fn main() -> Result<()> {
     let control_app = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/stats", get(stats))
+        .route("/v1/traces", get(list_traces))
         .route("/v1/images", get(list_images).delete(delete_image))
         .route("/v1/images/pull", post(pull_image))
         .route("/v1/images/push", post(push_image))
@@ -245,6 +254,22 @@ async fn stats(State(s): State<AppState>) -> impl IntoResponse {
         s.openai_listen.clone(),
     );
     Json(snap)
+}
+
+#[derive(Deserialize, Default)]
+struct TracesQuery {
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_traces(
+    State(s): State<AppState>,
+    Query(q): Query<TracesQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(50);
+    Json(s.metrics.traces(q.since, limit))
 }
 
 async fn list_images(State(s): State<AppState>) -> Response {

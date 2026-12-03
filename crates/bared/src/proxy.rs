@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use bare_spec::{ErrorResponse, Platform, RunRequest, VmInstance, VmStatus, resolve_alias};
+use bare_spec::{ErrorResponse, Platform, RequestTrace, RunRequest, VmInstance, VmStatus, resolve_alias};
 use bare_store::Store;
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
@@ -249,12 +249,14 @@ async fn chat_completions(
     let started = Instant::now();
 
     // Find running VM, or auto-boot (scale-to-zero) if pulled in local CAS
+    let boot_started = Instant::now();
     let vm = match ensure_vm_running(&state, &resolved_model).await {
         Ok(vm) => vm,
         Err((status, msg)) => {
             return (status, Json(ErrorResponse { error: msg })).into_response();
         }
     };
+    let cold_boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
 
     state.metrics.on_request_start(&vm.id);
 
@@ -297,7 +299,16 @@ async fn chat_completions(
     let inner = upstream
         .bytes_stream()
         .map_err(|e| std::io::Error::other(e.to_string()));
-    let metered = MeteredStream::new(inner, state.metrics.clone(), vm.id.clone(), started, is_sse);
+    let metered = MeteredStream::new(
+        inner,
+        state.metrics.clone(),
+        vm.id.clone(),
+        resolved_model,
+        status.as_u16(),
+        cold_boot_ms,
+        started,
+        is_sse,
+    );
     let body = Body::from_stream(metered);
 
     Response::builder()
@@ -313,21 +324,38 @@ struct MeteredStream<S> {
     inner: Pin<Box<S>>,
     metrics: MetricsRegistry,
     vm_id: String,
+    model: String,
+    status: u16,
+    cold_boot_ms: f64,
     started: Instant,
     is_sse: bool,
     sse_buf: String,
     json_buf: Vec<u8>,
     first_token_at: Option<Instant>,
     streamed_tokens: u64,
+    prompt_tokens: Option<u64>,
     reported_tokens: Option<u64>,
+    tokenize_ms: Option<f64>,
+    prefill_ms: Option<f64>,
+    prefill_tok_s: Option<f64>,
+    shim_ttft_ms: Option<f64>,
+    decode_ms: Option<f64>,
+    shim_decode_tok_s: Option<f64>,
+    think_tokens: Option<u64>,
+    content_tokens: Option<u64>,
+    majflt: Option<u64>,
     finished: bool,
 }
 
 impl<S> MeteredStream<S> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         inner: S,
         metrics: MetricsRegistry,
         vm_id: String,
+        model: String,
+        status: u16,
+        cold_boot_ms: f64,
         started: Instant,
         is_sse: bool,
     ) -> Self {
@@ -335,14 +363,67 @@ impl<S> MeteredStream<S> {
             inner: Box::pin(inner),
             metrics,
             vm_id,
+            model,
+            status,
+            cold_boot_ms,
             started,
             is_sse,
             sse_buf: String::new(),
             json_buf: Vec::new(),
             first_token_at: None,
             streamed_tokens: 0,
+            prompt_tokens: None,
             reported_tokens: None,
+            tokenize_ms: None,
+            prefill_ms: None,
+            prefill_tok_s: None,
+            shim_ttft_ms: None,
+            decode_ms: None,
+            shim_decode_tok_s: None,
+            think_tokens: None,
+            content_tokens: None,
+            majflt: None,
             finished: false,
+        }
+    }
+
+    fn extract_usage_and_timings(&mut self, v: &Value) {
+        if let Some(u) = v.get("usage") {
+            if let Some(p) = u.get("prompt_tokens").and_then(|t| t.as_u64()) {
+                self.prompt_tokens = Some(p);
+            }
+            if let Some(c) = u.get("completion_tokens").and_then(|t| t.as_u64()) {
+                self.reported_tokens = Some(c);
+            }
+        }
+        if let Some(t) = v.get("timings") {
+            if let Some(x) = t.get("tokenize_ms").and_then(|v| v.as_f64()) {
+                self.tokenize_ms = Some(x);
+            }
+            if let Some(x) = t.get("prefill_ms").and_then(|v| v.as_f64()) {
+                self.prefill_ms = Some(x);
+            }
+            if let Some(x) = t.get("prefill_tok_s").and_then(|v| v.as_f64()) {
+                self.prefill_tok_s = Some(x);
+            }
+            if let Some(x) = t.get("ttft_ms").and_then(|v| v.as_f64()) {
+                self.shim_ttft_ms = Some(x);
+            }
+            if let Some(x) = t.get("decode_ms").and_then(|v| v.as_f64()) {
+                self.decode_ms = Some(x);
+            }
+            if let Some(x) = t.get("decode_tok_s").and_then(|v| v.as_f64()) {
+                self.shim_decode_tok_s = Some(x);
+            }
+            if let Some(x) = t.get("think_tokens").and_then(|v| v.as_u64()) {
+                self.think_tokens = Some(x);
+            }
+            if let Some(x) = t.get("content_tokens").and_then(|v| v.as_u64()) {
+                self.content_tokens = Some(x);
+            }
+            if let Some(x) = t.get("majflt").and_then(|v| v.as_u64()) {
+                self.majflt = Some(x);
+            }
         }
     }
 
@@ -359,26 +440,24 @@ impl<S> MeteredStream<S> {
                     continue;
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    if let Some(toks) = v
-                        .get("usage")
-                        .and_then(|u| u.get("completion_tokens"))
-                        .and_then(|t| t.as_u64())
-                    {
-                        self.reported_tokens = Some(toks);
-                    }
-                    if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
-                        if !delta.is_empty() {
-                            if self.first_token_at.is_none() {
-                                let now = Instant::now();
-                                self.first_token_at = Some(now);
-                                self.metrics.on_first_token(
-                                    &self.vm_id,
-                                    now.duration_since(self.started).as_secs_f64() * 1000.0,
-                                );
-                            }
-                            self.streamed_tokens += 1;
-                            self.metrics.on_tokens(&self.vm_id, 1);
+                    self.extract_usage_and_timings(&v);
+                    let has_text = v["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                        || v["choices"][0]["delta"]["reasoning_content"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty());
+                    if has_text {
+                        if self.first_token_at.is_none() {
+                            let now = Instant::now();
+                            self.first_token_at = Some(now);
+                            self.metrics.on_first_token(
+                                &self.vm_id,
+                                now.duration_since(self.started).as_secs_f64() * 1000.0,
+                            );
                         }
+                        self.streamed_tokens += 1;
+                        self.metrics.on_tokens(&self.vm_id, 1);
                     }
                 }
             }
@@ -395,17 +474,13 @@ impl<S> MeteredStream<S> {
 
         if !self.is_sse && !self.json_buf.is_empty() {
             if let Ok(v) = serde_json::from_slice::<Value>(&self.json_buf) {
-                let toks = v
-                    .get("usage")
-                    .and_then(|u| u.get("completion_tokens"))
-                    .and_then(|t| t.as_u64())
-                    .unwrap_or(0);
+                self.extract_usage_and_timings(&v);
+                let toks = self.reported_tokens.unwrap_or(0);
                 let elapsed = self.started.elapsed();
                 if toks > 0 {
                     self.metrics
                         .on_first_token(&self.vm_id, elapsed.as_secs_f64() * 1000.0);
                     self.metrics.on_tokens(&self.vm_id, toks);
-                    self.reported_tokens = Some(toks);
                 }
             }
         } else if let Some(rep) = self.reported_tokens {
@@ -415,22 +490,67 @@ impl<S> MeteredStream<S> {
             }
         }
 
+        let total_ms = self.started.elapsed().as_secs_f64() * 1000.0;
         let tokens = self.reported_tokens.unwrap_or(self.streamed_tokens);
-        let final_rate = if tokens > 1 {
-            let secs = self
-                .first_token_at
-                .map(|t| t.elapsed().as_secs_f64())
-                .unwrap_or_else(|| self.started.elapsed().as_secs_f64());
-            if secs > 0.001 {
-                Some((tokens.saturating_sub(1) as f64) / secs)
+        let proxy_ttft_ms = self
+            .first_token_at
+            .map(|t| t.duration_since(self.started).as_secs_f64() * 1000.0);
+        let final_rate = self.shim_decode_tok_s.or_else(|| {
+            if tokens > 1 {
+                let secs = self
+                    .first_token_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+                if secs > 0.001 {
+                    Some((tokens.saturating_sub(1) as f64) / secs)
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else {
-            None
-        };
+        });
 
         self.metrics.on_request_end(&self.vm_id, final_rate);
+        let ttft_ms = self.shim_ttft_ms.or(proxy_ttft_ms);
+        let decode_ms = self.decode_ms.or_else(|| {
+            proxy_ttft_ms.map(|t| (total_ms - t).max(0.0))
+        });
+
+        let trace = RequestTrace {
+            id: 0,
+            timestamp: chrono::Utc::now(),
+            model: self.model.clone(),
+            vm_id: self.vm_id.clone(),
+            status: self.status,
+            cold_boot_ms: (self.cold_boot_ms * 10.0).round() / 10.0,
+            tokenize_ms: self.tokenize_ms,
+            prefill_ms: self.prefill_ms,
+            prefill_tok_s: self.prefill_tok_s,
+            ttft_ms: ttft_ms.map(|v| (v * 10.0).round() / 10.0),
+            decode_ms: decode_ms.map(|v| (v * 10.0).round() / 10.0),
+            total_ms: (total_ms * 10.0).round() / 10.0,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: tokens,
+            think_tokens: self.think_tokens,
+            content_tokens: self.content_tokens,
+            decode_tok_s: final_rate.map(|v| (v * 10.0).round() / 10.0),
+            majflt: self.majflt,
+        };
+        info!(
+            model = %trace.model,
+            vm_id = %trace.vm_id,
+            status = trace.status,
+            boot_ms = trace.cold_boot_ms,
+            ttft_ms = ?trace.ttft_ms,
+            prefill_ms = ?trace.prefill_ms,
+            decode_tok_s = ?trace.decode_tok_s,
+            prompt_toks = ?trace.prompt_tokens,
+            gen_toks = trace.completion_tokens,
+            majflt = ?trace.majflt,
+            "proxy request complete"
+        );
+        self.metrics.record_trace(trace);
     }
 }
 

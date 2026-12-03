@@ -550,6 +550,7 @@ async fn apply_fixes(sock: &Path) -> Vec<String> {
                     openai_listen,
                     mode,
                     max_loaded_models,
+                    debug: false,
                     bared_bin: Some(bared_path.clone()),
                 },
                 sock,

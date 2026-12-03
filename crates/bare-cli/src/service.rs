@@ -23,6 +23,9 @@ pub enum ServiceAction {
         /// Override max concurrently loaded models (0 = unlimited)
         #[arg(long)]
         max_loaded_models: Option<usize>,
+        /// Enable verbose daemon debug logging
+        #[arg(long)]
+        debug: bool,
         /// Optional explicit path to the bared binary
         #[arg(long)]
         bared_bin: Option<PathBuf>,
@@ -50,8 +53,9 @@ pub async fn handle(action: ServiceAction, sock: &Path) -> Result<()> {
             openai_listen,
             mode,
             max_loaded_models,
+            debug,
             bared_bin,
-        } => install(&openai_listen, &mode, max_loaded_models, bared_bin).await,
+        } => install(&openai_listen, &mode, max_loaded_models, debug, bared_bin).await,
         ServiceAction::Start => start(),
         ServiceAction::Stop => stop(),
         ServiceAction::Restart => restart(),
@@ -142,6 +146,7 @@ async fn install(
     openai_listen: &str,
     mode: &str,
     max_loaded_models: Option<usize>,
+    debug: bool,
     explicit_bin: Option<PathBuf>,
 ) -> Result<()> {
     if mode != "desktop" && mode != "server" {
@@ -168,6 +173,11 @@ async fn install(
         ),
         None => String::new(),
     };
+    let debug_xml = if debug {
+        "\n        <string>--debug</string>"
+    } else {
+        ""
+    };
 
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -184,7 +194,7 @@ async fn install(
         <string>--openai-listen</string>
         <string>{openai_listen}</string>
         <string>--mode</string>
-        <string>{mode}</string>{max_models_xml}
+        <string>{mode}</string>{max_models_xml}{debug_xml}
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -330,6 +340,7 @@ async fn install(
     openai_listen: &str,
     mode: &str,
     max_loaded_models: Option<usize>,
+    debug: bool,
     explicit_bin: Option<PathBuf>,
 ) -> Result<()> {
     if mode != "desktop" && mode != "server" {
@@ -347,6 +358,7 @@ async fn install(
         Some(n) => format!(" --max-loaded-models {n}"),
         None => String::new(),
     };
+    let debug_arg = if debug { " --debug" } else { "" };
 
     let content = format!(
         r#"[Unit]
@@ -356,7 +368,7 @@ After=network-online.target
 [Service]
 Type=simple
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart={bared} --data-dir {data_dir} --openai-listen {openai_listen} --mode {mode}{max_models_arg}
+ExecStart={bared} --data-dir {data_dir} --openai-listen {openai_listen} --mode {mode}{max_models_arg}{debug_arg}
 Restart=on-failure
 RestartSec=2
 
