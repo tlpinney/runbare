@@ -81,6 +81,15 @@ bare service logs         # view daemon logs
      bare-shim-hvf (macOS)         bare-shim-kvm (Linux)
 ```
 
+## Pi Coding Agent Integration (`pi-runbare`)
+
+Use local `runbare` models (`inkling-2-mini`, `qwen3-4b`, and any pulled image) directly inside [Pi](https://pi.dev) with [**`pi-runbare`**](https://github.com/tlpinney/pi-runbare):
+
+```bash
+pi install git:github.com/tlpinney/pi-runbare
+pi --provider runbare --model inkling-2-mini
+```
+
 ## Building from Source (Rust 1.85+)
 
 ```bash
