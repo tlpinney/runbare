@@ -1,8 +1,14 @@
 [package]
 name = "bare-spec"
+description = "OCI manifest, image reference, platform, and daemon API types for runbare"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
 chrono.workspace = true

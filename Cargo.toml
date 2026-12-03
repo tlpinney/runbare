@@ -14,6 +14,9 @@ version = "0.1.7"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tlpinney/runbare"
+homepage = "https://runbare.dev"
+keywords = ["llm", "inference", "metal", "kvm", "microvm"]
+categories = ["command-line-utilities", "science"]
 
 [workspace.dependencies]
 anyhow = "1"
@@ -41,6 +44,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
-bare-spec = { path = "crates/bare-spec" }
-bare-store = { path = "crates/bare-store" }
-bare-registry = { path = "crates/bare-registry" }
+bare-spec = { version = "0.1.7", path = "crates/bare-spec" }
+bare-store = { version = "0.1.7", path = "crates/bare-store" }
+bare-registry = { version = "0.1.7", path = "crates/bare-registry" }

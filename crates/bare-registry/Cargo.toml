@@ -1,8 +1,14 @@
 [package]
 name = "bare-registry"
+description = "Hugging Face (hf://) and OCI Distribution v2 (oci://) registry client for runbare"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
 anyhow.workspace = true

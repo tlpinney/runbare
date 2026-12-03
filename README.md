@@ -17,14 +17,18 @@ Also supports Thinking Machines' **`Inkling-2-Mini`** (`26.4B` MoE / `3.4B` acti
 
 ## Quickstart
 
-### 1. Install prebuilt binaries
-Prebuilt release binaries are published for **Apple Silicon (`darwin-arm64`)**, **Linux `amd64`**, and **Linux `arm64`**:
+### 1. Install
+Prebuilt release binaries are published for **Apple Silicon (`darwin-arm64`, Apple Developer ID signed)**, **Linux `amd64`**, and **Linux `arm64`**:
 
 ```bash
+# Homebrew (macOS & Linux — installs `bare`, `bared`, shims, and shell completions)
+brew install tlpinney/tap/runbare
+
+# Or via shell installer (SHA-256 verified, no sudo)
 curl -fsSL https://runbare.dev/install.sh | sh
 ```
 
-*(Installs `bare` to `~/.local/bin` and `bared` + bundled VM shims to `~/.local/libexec/runbare/` with SHA-256 verification, keeping `PATH` clean. Update anytime with `bare update`.)*
+*(Places `bare` in `bin/` and `bared` + bundled VM shims in `libexec/runbare/`, keeping `PATH` clean. Update anytime with `brew upgrade runbare` or `bare update`.)*
 
 > **Linux `/dev/kvm` permissions:** Ensure your user is in the `kvm` group (`sudo usermod -aG kvm "$USER"` and re-login).
 
