@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use tokio::net::UnixStream;
 
 #[derive(Debug, Parser)]
-#[command(name = "bare", about = "CLI for bared — bare-metal LLM micro-VMs (https://github.com/tlpinney/runbare)")]
+#[command(name = "bare", version, about = "CLI for bared — bare-metal LLM micro-VMs (https://github.com/tlpinney/runbare)")]
 struct Cli {
     /// Path to bared Unix socket (default: ~/.bared/bared.sock)
     #[arg(long, global = true)]
@@ -182,6 +182,9 @@ enum Commands {
 
     /// Diagnose runbare health, misconfigurations, stale binaries, and zombie daemons/shims
     Doctor(doctor::DoctorArgs),
+
+    /// Show bare CLI and bared daemon versions
+    Version,
 
     /// Update bare, bared, and bundled shims to the latest GitHub Release (SHA-256 verified)
     #[command(visible_alias = "upgrade")]
@@ -468,6 +471,13 @@ async fn main() -> Result<()> {
         }
         Commands::Doctor(args) => {
             doctor::run(args, &sock).await?;
+        }
+        Commands::Version => {
+            println!("bare   v{}", env!("CARGO_PKG_VERSION"));
+            match uds_json::<(), HealthResponse>(&sock, Method::GET, "/v1/health", None).await {
+                Ok(h) => println!("bared  v{} ({})", h.version, h.platform),
+                Err(_) => println!("bared  stopped"),
+            }
         }
         Commands::Update {
             version,
