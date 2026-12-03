@@ -1,5 +1,6 @@
 mod bench;
 mod chat;
+mod doctor;
 mod service;
 mod top;
 
@@ -178,6 +179,9 @@ enum Commands {
         #[command(subcommand)]
         action: service::ServiceAction,
     },
+
+    /// Diagnose runbare health, misconfigurations, stale binaries, and zombie daemons/shims
+    Doctor(doctor::DoctorArgs),
 
     /// Update bare, bared, and bundled shims to the latest GitHub Release (SHA-256 verified)
     #[command(visible_alias = "upgrade")]
@@ -461,6 +465,9 @@ async fn main() -> Result<()> {
         }
         Commands::Service { action } => {
             service::handle(action, &sock).await?;
+        }
+        Commands::Doctor(args) => {
+            doctor::run(args, &sock).await?;
         }
         Commands::Update {
             version,
