@@ -1,8 +1,19 @@
 # runbare — Bare-Metal LLM Micro-VM Runtime (`bare` & `bared`)
 
-A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)**.
+A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)** — zero Docker, zero Python, **87 ms** cold boot, and **2.5–3.8×** faster decode than `llama.cpp` & Apple MLX on Apple Silicon.
 
-Website & benchmarks: **[runbare.dev](https://runbare.dev)**
+![Cold Boot-to-Decode Race: runbare vs llama.cpp vs Apple MLX](docs/boot-to-decode.gif)
+
+## Benchmarks (Apple M3 · Qwen3-4B-Instruct-2507 · 32K ctx)
+
+| Engine | Cold Boot | Prose | Code | Math | PP512 | 5.5K ctx |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`runbare` (`Q4M3` + EAGLE-3)** | **87 ms** | **58.2 (61.2)** | **82.3** | **103.3** | **374.2** | **34.4 tok/s** |
+| Apple MLX (`4bit` / `8bit`) | ~3,300 ms | 32.9 / 16.9 | 30.1 / 17.0 | 31.4 / 17.3 | 346.4 / 315.2 | 22.7 / 14.4 |
+| `llama.cpp` (`Q4_K_M`+spec / `Q8_0`) | 0.9–1.8 s | 23.0 / 18.0 | 28.8 / 18.4 | 27.2 / 17.1 | 204.8 / 307.0 | 23.4 / 14.0 |
+| Mirai `uzu` (v0.7.5) | — | 76.0 | 78.4 | — | 364.2 | 34.1s wall |
+
+Also supports Thinking Machines' **`Inkling-2-Mini`** (`26.4B` MoE / `3.4B` active, Apache-2.0) running on a base **16 GB Mac** (`280 ms` warm TTFT w/ KV prefix cache, `~31 tok/s` CLI) and **60.8 tok/s** (`64.7 tok/s` code) on NVIDIA L4 (`+17.5%` decode / `5.3×` faster startup vs `llama.cpp`).
 
 ## Quickstart
 
@@ -13,29 +24,32 @@ Prebuilt release binaries are published for **Apple Silicon (`darwin-arm64`)**, 
 curl -fsSL https://runbare.dev/install.sh | sh
 ```
 
-*(Installs `bare`, `bared`, and on Linux `bare-shim-kvm` from [GitHub Releases](https://github.com/tlpinney/runbare/releases) to `~/.local/bin` with SHA-256 verification.)*
+*(Installs `bare` to `~/.local/bin` and `bared` + bundled VM shims to `~/.local/libexec/runbare/` with SHA-256 verification, keeping `PATH` clean. Update anytime with `bare update`.)*
 
 > **Linux `/dev/kvm` permissions:** Ensure your user is in the `kvm` group (`sudo usermod -aG kvm "$USER"` and re-login).
 
 ### 2. Start the background daemon (`bared`)
-Installs and starts `bared` as a native user service (`launchd` with `ProcessType=Interactive` on macOS, `systemd --user` on Linux):
+Installs and starts `bared` as a native user service (`launchd` with `ProcessType=Interactive` on macOS, `systemd --user` on Linux). Defaults to `--mode desktop` (`max_loaded_models=1`, auto-evicting idle VMs on model switch); pass `--mode server` for multi-model servers:
 
 ```bash
 bare service install
 bare service status
 ```
 
-### 3. Pull & chat with a bare-metal model image
+### 3. Pull, benchmark, and chat
 
 ```bash
-# Pull a prebuilt multi-arch image (short alias `qwen3-4b` -> `hf://tlpinney/runbare-qwen3-4b`)
+# List curated models you can pull by short alias
+bare models
+
+# Pull Qwen3-4B (2.6 GiB, 32K ctx) or Inkling-2-Mini (8.9 GiB, 26.4B MoE)
 bare pull qwen3-4b
 
-# One-shot streaming prompt (auto-boots the micro-VM on first request)
-bare chat qwen3-4b "Explain how an OS-less micro-VM boots"
+# Reproduce TTFT, decode, and prefill benchmarks on your own machine
+bare bench qwen3-4b --markdown
 
-# Or start an interactive multi-turn chat REPL
-bare chat qwen3-4b
+# One-shot streaming prompt or interactive REPL (auto-boots on first request)
+bare chat qwen3-4b "Explain how an OS-less micro-VM boots"
 ```
 
 `bared` exposes:
@@ -43,16 +57,17 @@ bare chat qwen3-4b
 - **Anthropic Messages API:** `http://127.0.0.1:8080/v1/messages` (works with Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=runbare claude`)
 - **Prometheus metrics:** `http://127.0.0.1:8080/metrics`
 
-Manage running micro-VMs and cached images:
+### Observability, Diagnostics & Management
 
 ```bash
-bare top                  # live btop-style TUI dashboard (sparkline, RSS, TTFT, tok/s, logs)
-bare bench <model>        # reproducible TTFT, decode, and prefill benchmark (--markdown, --json, --url)
-bare ps                   # list running micro-VMs
-bare logs -f <vm-id>      # stream shim logs live (supports `-n <lines>`)
-bare stop <vm-id>         # stop a running micro-VM
-bare images               # list locally cached images
-bare service logs         # view daemon logs
+bare top                             # live btop-style TUI dashboard (sparkline, RSS, TTFT, tok/s, logs)
+bare trace -f                        # live-tail per-request boot, TTFT, prefill, decode, KV cache & page faults
+bare profile --out trace.json        # zero-overhead mmap flight-recorder -> open in https://ui.perfetto.dev
+bare doctor --fix                    # check health, PATH hygiene, stale sockets & zombie shims
+bare ps                              # list running micro-VMs
+bare stop --all                      # stop all running micro-VMs
+bare update                          # self-update bare, bared, and bundled shims (SHA-256 verified)
+bare version                         # print CLI and daemon versions
 ```
 
 ## Supported Platforms
