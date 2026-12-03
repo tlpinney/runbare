@@ -51,12 +51,14 @@ fi
 
 tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
-rm -f "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared" "${INSTALL_DIR}/bare-shim-kvm"
+rm -f "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared" "${INSTALL_DIR}/bare-shim-kvm" "${INSTALL_DIR}/bare-shim-hvf" "${INSTALL_DIR}/bare-shim-inkling2"
 cp "${TMP_DIR}/runbare-${TARGET}/"* "$INSTALL_DIR/"
 chmod +x "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared"
-if [ -f "${INSTALL_DIR}/bare-shim-kvm" ]; then
-  chmod +x "${INSTALL_DIR}/bare-shim-kvm"
-fi
+for shim in bare-shim-kvm bare-shim-hvf bare-shim-inkling2; do
+  if [ -f "${INSTALL_DIR}/${shim}" ]; then
+    chmod +x "${INSTALL_DIR}/${shim}"
+  fi
+done
 
 echo ""
 echo "Installed runbare (${TARGET}) to ${INSTALL_DIR}:"
