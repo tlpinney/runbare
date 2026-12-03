@@ -178,6 +178,17 @@ enum Commands {
         #[command(subcommand)]
         action: service::ServiceAction,
     },
+
+    /// Update bare, bared, and bundled shims to the latest GitHub Release (SHA-256 verified)
+    #[command(visible_alias = "upgrade")]
+    Update {
+        /// Specific release tag to install (e.g. v0.1.5; defaults to latest)
+        #[arg(long, default_value = "latest")]
+        version: String,
+        /// Skip restarting the bared background service after updating
+        #[arg(long)]
+        no_restart: bool,
+    },
 }
 
 #[tokio::main]
@@ -450,6 +461,48 @@ async fn main() -> Result<()> {
         }
         Commands::Service { action } => {
             service::handle(action, &sock).await?;
+        }
+        Commands::Update {
+            version,
+            no_restart,
+        } => {
+            let install_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .filter(|d| !d.to_string_lossy().contains("target/"))
+                .unwrap_or_else(|| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    PathBuf::from(home).join(".local/bin")
+                });
+            println!(
+                "Updating runbare (current: v{}, target: {}) into {}...",
+                env!("CARGO_PKG_VERSION"),
+                version,
+                install_dir.display()
+            );
+            let script = r#"set -eu
+SCRIPT="$(curl -fsSL https://runbare.dev/install.sh 2>/dev/null || curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh)"
+printf '%s\n' "$SCRIPT" | sh"#;
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env("RUNBARE_INSTALL_DIR", &install_dir)
+                .env("RUNBARE_VERSION", &version)
+                .status()
+                .context("failed to run runbare installer")?;
+            if !status.success() {
+                bail!("runbare update failed (exit status {status})");
+            }
+            if !no_restart
+                && uds_json::<(), HealthResponse>(&sock, Method::GET, "/v1/health", None)
+                    .await
+                    .is_ok()
+            {
+                println!("Restarting bared user service...");
+                if let Err(e) = service::handle(service::ServiceAction::Restart, &sock).await {
+                    eprintln!("note: could not restart bared service automatically ({e}); restart bared manually if needed.");
+                }
+            }
         }
     }
     Ok(())
