@@ -540,9 +540,16 @@ async fn apply_fixes(sock: &Path) -> Vec<String> {
                 .as_ref()
                 .and_then(|h| h.openai_listen.clone())
                 .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+            let mode = health
+                .as_ref()
+                .and_then(|h| h.mode.clone())
+                .unwrap_or_else(|| "desktop".to_string());
+            let max_loaded_models = health.as_ref().and_then(|h| h.max_loaded_models);
             if service::handle(
                 service::ServiceAction::Install {
                     openai_listen,
+                    mode,
+                    max_loaded_models,
                     bared_bin: Some(bared_path.clone()),
                 },
                 sock,

@@ -17,6 +17,12 @@ pub enum ServiceAction {
         /// OpenAI proxy listen address (empty to disable)
         #[arg(long, default_value = "127.0.0.1:8080")]
         openai_listen: String,
+        /// Scheduling mode: `desktop` (1 loaded model default, auto-evicts idle VM on switch) or `server` (multi-model)
+        #[arg(long, default_value = "desktop")]
+        mode: String,
+        /// Override max concurrently loaded models (0 = unlimited)
+        #[arg(long)]
+        max_loaded_models: Option<usize>,
         /// Optional explicit path to the bared binary
         #[arg(long)]
         bared_bin: Option<PathBuf>,
@@ -42,8 +48,10 @@ pub async fn handle(action: ServiceAction, sock: &Path) -> Result<()> {
     match action {
         ServiceAction::Install {
             openai_listen,
+            mode,
+            max_loaded_models,
             bared_bin,
-        } => install(&openai_listen, bared_bin).await,
+        } => install(&openai_listen, &mode, max_loaded_models, bared_bin).await,
         ServiceAction::Start => start(),
         ServiceAction::Stop => stop(),
         ServiceAction::Restart => restart(),
@@ -130,7 +138,15 @@ fn current_uid() -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<()> {
+async fn install(
+    openai_listen: &str,
+    mode: &str,
+    max_loaded_models: Option<usize>,
+    explicit_bin: Option<PathBuf>,
+) -> Result<()> {
+    if mode != "desktop" && mode != "server" {
+        bail!("invalid --mode '{mode}' (expected 'desktop' or 'server')");
+    }
     let bared = resolve_bared_bin(explicit_bin)?;
     let data_dir = Store::default_root();
     fs::create_dir_all(&data_dir)?;
@@ -146,6 +162,13 @@ async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<(
         home.display()
     );
 
+    let max_models_xml = match max_loaded_models {
+        Some(n) => format!(
+            "\n        <string>--max-loaded-models</string>\n        <string>{n}</string>"
+        ),
+        None => String::new(),
+    };
+
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -160,6 +183,8 @@ async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<(
         <string>{data_dir}</string>
         <string>--openai-listen</string>
         <string>{openai_listen}</string>
+        <string>--mode</string>
+        <string>{mode}</string>{max_models_xml}
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -205,6 +230,7 @@ async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<(
     println!("installed & started launchd agent {LAUNCHD_LABEL}");
     println!("  plist:  {}", plist.display());
     println!("  binary: {}", bared.display());
+    println!("  mode:   {mode}");
     println!("  logs:   {}", log_path.display());
     Ok(())
 }
@@ -300,7 +326,15 @@ fn unit_path() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<()> {
+async fn install(
+    openai_listen: &str,
+    mode: &str,
+    max_loaded_models: Option<usize>,
+    explicit_bin: Option<PathBuf>,
+) -> Result<()> {
+    if mode != "desktop" && mode != "server" {
+        bail!("invalid --mode '{mode}' (expected 'desktop' or 'server')");
+    }
     let bared = resolve_bared_bin(explicit_bin)?;
     let data_dir = Store::default_root();
     fs::create_dir_all(&data_dir)?;
@@ -308,6 +342,11 @@ async fn install(openai_listen: &str, explicit_bin: Option<PathBuf>) -> Result<(
     if let Some(parent) = unit.parent() {
         fs::create_dir_all(parent)?;
     }
+
+    let max_models_arg = match max_loaded_models {
+        Some(n) => format!(" --max-loaded-models {n}"),
+        None => String::new(),
+    };
 
     let content = format!(
         r#"[Unit]
@@ -317,7 +356,7 @@ After=network-online.target
 [Service]
 Type=simple
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart={bared} --data-dir {data_dir} --openai-listen {openai_listen}
+ExecStart={bared} --data-dir {data_dir} --openai-listen {openai_listen} --mode {mode}{max_models_arg}
 Restart=on-failure
 RestartSec=2
 
@@ -335,6 +374,7 @@ WantedBy=default.target
     println!("installed & started systemd user service {SYSTEMD_UNIT}");
     println!("  unit:   {}", unit.display());
     println!("  binary: {}", bared.display());
+    println!("  mode:   {mode}");
     println!("  tip:    run `loginctl enable-linger $USER` on headless servers");
     Ok(())
 }
@@ -436,6 +476,13 @@ async fn status(sock: &Path) -> Result<()> {
     {
         Ok(h) => {
             println!("daemon:       running (v{}, {})", h.version, h.platform);
+            if let Some(mode) = h.mode {
+                let cap = match h.max_loaded_models {
+                    Some(n) => format!("max_loaded_models={n}"),
+                    None => "unlimited".to_string(),
+                };
+                println!("mode:         {mode} ({cap})");
+            }
             println!("socket:       {}", sock.display());
             if let Some(oai) = h.openai_listen {
                 println!("openai_proxy: http://{oai}");

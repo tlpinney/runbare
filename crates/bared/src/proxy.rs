@@ -30,6 +30,7 @@ pub struct ProxyState {
     pub supervisor: Arc<ShimSupervisor>,
     pub metrics: MetricsRegistry,
     pub openai_listen: Option<String>,
+    pub max_loaded_models: Option<usize>,
     pub http: Client,
     pub boot_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
@@ -123,6 +124,14 @@ pub(crate) async fn ensure_vm_running(
         return Ok(vm);
     }
 
+    evict_idle_for_capacity(
+        &state.supervisor,
+        &state.metrics,
+        state.max_loaded_models,
+        resolved_model,
+    )
+    .await;
+
     info!(model = %resolved_model, "scale-to-zero: auto-booting VM shim for model");
     let req = RunRequest {
         reference: resolved_model.to_string(),
@@ -149,6 +158,51 @@ pub(crate) async fn ensure_vm_running(
             StatusCode::NOT_FOUND,
             format!("failed to start model '{resolved_model}': {e}"),
         )),
+    }
+}
+
+/// Evict least-recently-used idle VMs (`active_streams == 0`) so that booting
+/// `incoming_model` stays within `max_loaded_models`. Never evicts a VM with
+/// active in-flight streams.
+pub(crate) async fn evict_idle_for_capacity(
+    supervisor: &ShimSupervisor,
+    metrics: &MetricsRegistry,
+    max_loaded_models: Option<usize>,
+    incoming_model: &str,
+) {
+    let Some(limit) = max_loaded_models else {
+        return;
+    };
+    if limit == 0 {
+        return;
+    }
+
+    let vms = supervisor.list().await;
+    let running_count = vms
+        .iter()
+        .filter(|v| matches!(v.status, VmStatus::Running | VmStatus::Starting))
+        .count();
+    if running_count < limit {
+        return;
+    }
+
+    let need_to_evict = running_count.saturating_sub(limit.saturating_sub(1));
+    let candidates = metrics.lru_idle_vms(&vms);
+    let mut evicted = 0usize;
+    for vm_id in candidates {
+        if evicted >= need_to_evict {
+            break;
+        }
+        info!(
+            vm_id = %vm_id,
+            incoming_model = %incoming_model,
+            max_loaded_models = limit,
+            "evicting idle VM to free memory for incoming model"
+        );
+        match supervisor.stop(&vm_id).await {
+            Ok(_) => evicted += 1,
+            Err(e) => warn!(vm_id = %vm_id, error = %e, "failed to evict idle VM"),
+        }
     }
 }
 

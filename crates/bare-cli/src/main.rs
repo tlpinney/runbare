@@ -149,7 +149,14 @@ enum Commands {
     Ps,
 
     /// Stop a running VM instance
-    Stop { id: String },
+    /// Stop a running VM instance (or all running VMs with --all)
+    Stop {
+        /// VM ID or name (omit when using --all)
+        id: Option<String>,
+        /// Stop all running VM instances
+        #[arg(short, long)]
+        all: bool,
+    },
 
     /// Remove a VM instance and its bundle directory
     Rm { id: String },
@@ -221,6 +228,13 @@ async fn main() -> Result<()> {
             println!("status:       {}", h.status);
             println!("version:      {}", h.version);
             println!("platform:     {}", h.platform);
+            if let Some(mode) = h.mode {
+                let cap = match h.max_loaded_models {
+                    Some(n) => format!("max_loaded_models={n}"),
+                    None => "unlimited".to_string(),
+                };
+                println!("mode:         {mode} ({cap})");
+            }
             println!("data_dir:     {}", h.data_dir.display());
             if let Some(oai) = h.openai_listen {
                 println!("openai_proxy: http://{oai}");
@@ -416,10 +430,38 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Stop { id } => {
-            let vm: VmInstance =
-                uds_json(&sock, Method::POST, &format!("/v1/vms/{id}/stop"), None::<&()>).await?;
-            println!("stopped {}", vm.id);
+        Commands::Stop { id, all } => {
+            if all {
+                let vms: Vec<VmInstance> =
+                    uds_json(&sock, Method::GET, "/v1/vms", None::<&()>).await?;
+                let mut stopped = 0usize;
+                for vm in vms {
+                    if matches!(
+                        vm.status,
+                        bare_spec::VmStatus::Running | bare_spec::VmStatus::Starting
+                    ) {
+                        let res: VmInstance = uds_json(
+                            &sock,
+                            Method::POST,
+                            &format!("/v1/vms/{}/stop", vm.id),
+                            None::<&()>,
+                        )
+                        .await?;
+                        println!("stopped {} ({})", res.id, res.image_ref);
+                        stopped += 1;
+                    }
+                }
+                if stopped == 0 {
+                    println!("no running VMs to stop");
+                }
+            } else if let Some(id) = id {
+                let vm: VmInstance =
+                    uds_json(&sock, Method::POST, &format!("/v1/vms/{id}/stop"), None::<&()>)
+                        .await?;
+                println!("stopped {}", vm.id);
+            } else {
+                bail!("pass a VM ID/name or `--all`");
+            }
         }
         Commands::Rm { id } => {
             uds_empty(&sock, Method::DELETE, &format!("/v1/vms/{id}")).await?;

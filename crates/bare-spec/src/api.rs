@@ -10,6 +10,10 @@ pub struct HealthResponse {
     pub platform: crate::Platform,
     pub data_dir: PathBuf,
     pub openai_listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_loaded_models: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

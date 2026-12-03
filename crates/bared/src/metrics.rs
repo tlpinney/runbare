@@ -113,6 +113,39 @@ impl MetricsRegistry {
         to_reap
     }
 
+    /// Return IDs of running VMs that have no active streams, sorted least-recently-used first.
+    pub fn lru_idle_vms(&self, vms: &[VmInstance]) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let utc_now = Utc::now();
+        let mut idle_vms: Vec<(Duration, String)> = Vec::new();
+
+        for vm in vms {
+            if vm.status != VmStatus::Running {
+                continue;
+            }
+            let (active, idle_dur) = if let Some(m) = g.per_vm.get(&vm.id) {
+                let idle = m
+                    .last_activity
+                    .map(|t| now.duration_since(t))
+                    .unwrap_or_else(|| {
+                        Duration::from_secs((utc_now - vm.created_at).num_seconds().max(0) as u64)
+                    });
+                (m.active_streams, idle)
+            } else {
+                let idle =
+                    Duration::from_secs((utc_now - vm.created_at).num_seconds().max(0) as u64);
+                (0, idle)
+            };
+            if active == 0 {
+                idle_vms.push((idle_dur, vm.id.clone()));
+            }
+        }
+        // Largest idle duration first (least-recently-used first)
+        idle_vms.sort_by(|a, b| b.0.cmp(&a.0));
+        idle_vms.into_iter().map(|(_, id)| id).collect()
+    }
+
     pub fn spawn_sampler(&self) {
         let reg = self.clone();
         tokio::spawn(async move {

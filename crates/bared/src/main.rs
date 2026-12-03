@@ -19,7 +19,7 @@ use bare_spec::{
 };
 use bare_store::Store;
 use bytes::Bytes;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde::Deserialize;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -29,8 +29,25 @@ use tokio::net::{TcpListener, UnixListener};
 use tracing::{info, warn};
 
 use crate::metrics::MetricsRegistry;
-use crate::proxy::{ProxyState, openai_router};
+use crate::proxy::{ProxyState, evict_idle_for_capacity, openai_router};
 use crate::supervisor::ShimSupervisor;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DaemonMode {
+    /// Single-user mode: keeps at most 1 model loaded by default (evicts idle VM when switching models)
+    Desktop,
+    /// Multi-model server mode: keeps multiple models hot concurrently (unlimited unless --max-loaded-models is set)
+    Server,
+}
+
+impl DaemonMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            DaemonMode::Desktop => "desktop",
+            DaemonMode::Server => "server",
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "bared", about = "Bare-metal LLM micro-VM daemon (https://github.com/tlpinney/runbare)")]
@@ -47,13 +64,21 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8080")]
     openai_listen: String,
 
-    /// Default shim binary path (e.g. ~/.local/bin/bare-shim-hvf or ~/.local/bin/bare-shim-kvm)
+    /// Default shim binary path (e.g. ~/.local/libexec/runbare/bare-shim-hvf or bare-shim-kvm)
     #[arg(long)]
     default_shim: Option<PathBuf>,
 
     /// Scale-to-zero idle timeout in seconds (0 disables auto-sleep)
     #[arg(long, default_value_t = 300)]
     idle_timeout: u64,
+
+    /// Daemon scheduling mode: `desktop` (single-user, 1 loaded model default) or `server` (multi-model)
+    #[arg(long, value_enum, default_value_t = DaemonMode::Desktop)]
+    mode: DaemonMode,
+
+    /// Maximum concurrently loaded models (0 = unlimited; defaults to 1 in desktop mode, unlimited in server mode)
+    #[arg(long)]
+    max_loaded_models: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -63,6 +88,8 @@ struct AppState {
     supervisor: Arc<ShimSupervisor>,
     metrics: MetricsRegistry,
     openai_listen: Option<String>,
+    mode: DaemonMode,
+    max_loaded_models: Option<usize>,
 }
 
 #[tokio::main]
@@ -121,12 +148,23 @@ async fn main() -> Result<()> {
         Some(args.openai_listen.clone())
     };
 
+    let max_loaded_models = match args.max_loaded_models {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => match args.mode {
+            DaemonMode::Desktop => Some(1),
+            DaemonMode::Server => None,
+        },
+    };
+
     let state = AppState {
         store: Arc::clone(&store),
         registry,
         supervisor: Arc::clone(&supervisor),
         metrics: metrics.clone(),
         openai_listen: openai_listen.clone(),
+        mode: args.mode,
+        max_loaded_models,
     };
 
     let control_app = Router::new()
@@ -147,6 +185,8 @@ async fn main() -> Result<()> {
     info!(
         socket = %socket_path.display(),
         platform = %Platform::current(),
+        mode = %args.mode.as_str(),
+        max_loaded_models = ?max_loaded_models,
         "bared control API listening"
     );
 
@@ -156,6 +196,7 @@ async fn main() -> Result<()> {
             supervisor: Arc::clone(&supervisor),
             metrics: metrics.clone(),
             openai_listen: Some(addr.clone()),
+            max_loaded_models,
             http: reqwest::Client::new(),
             boot_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         };
@@ -190,6 +231,8 @@ async fn health(State(s): State<AppState>) -> impl IntoResponse {
         platform: Platform::current(),
         data_dir: s.store.root().to_path_buf(),
         openai_listen: s.openai_listen.clone(),
+        mode: Some(s.mode.as_str().into()),
+        max_loaded_models: s.max_loaded_models,
     })
 }
 
@@ -292,6 +335,7 @@ async fn list_vms(State(s): State<AppState>) -> impl IntoResponse {
 }
 
 async fn run_vm(State(s): State<AppState>, Json(req): Json<RunRequest>) -> Response {
+    evict_idle_for_capacity(&s.supervisor, &s.metrics, s.max_loaded_models, &req.reference).await;
     match s.supervisor.run(&req).await {
         Ok(vm) => {
             s.metrics.touch_vm(&vm.id);
