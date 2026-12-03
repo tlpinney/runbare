@@ -2,13 +2,15 @@
 
 A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)**.
 
+Website & benchmarks: **[runbare.dev](https://runbare.dev)**
+
 ## Quickstart
 
 ### 1. Install prebuilt binaries
 Prebuilt release binaries are published for **Apple Silicon (`darwin-arm64`)**, **Linux `amd64`**, and **Linux `arm64`**:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh | sh
+curl -fsSL https://runbare.dev/install.sh | sh
 ```
 
 *(Installs `bare`, `bared`, and on Linux `bare-shim-kvm` from [GitHub Releases](https://github.com/tlpinney/runbare/releases) to `~/.local/bin` with SHA-256 verification.)*

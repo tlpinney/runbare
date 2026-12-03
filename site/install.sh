@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
-# runbare installer — https://github.com/tlpinney/runbare
+# runbare installer — https://runbare.dev
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh | sh
+#   curl -fsSL https://runbare.dev/install.sh | sh
 set -eu
 
 REPO="${RUNBARE_REPO:-tlpinney/runbare}"
@@ -51,6 +51,7 @@ fi
 
 tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
+rm -f "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared" "${INSTALL_DIR}/bare-shim-kvm"
 cp "${TMP_DIR}/runbare-${TARGET}/"* "$INSTALL_DIR/"
 chmod +x "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared"
 if [ -f "${INSTALL_DIR}/bare-shim-kvm" ]; then
@@ -73,5 +74,5 @@ esac
 echo ""
 echo "Next steps:"
 echo "  bare service install"
-echo "  bare pull hf://tlpinney/runbare-qwen3-4b"
-echo "  bare chat hf://tlpinney/runbare-qwen3-4b \"Hello from bare metal!\""
+echo "  bare pull qwen3-4b"
+echo "  bare chat qwen3-4b \"Hello from bare metal!\""
