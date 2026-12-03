@@ -105,6 +105,14 @@ enum Commands {
     /// List locally stored VM images
     Images,
 
+    /// List built-in default models available to pull (e.g. `bare pull inkling-2-mini`)
+    #[command(visible_alias = "catalog")]
+    Models {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Remove an image from local metadata
     Rmi { reference: String },
 
@@ -297,6 +305,34 @@ async fn main() -> Result<()> {
                     human_bytes(img.total_size),
                     if img.has_kernel { "yes" } else { "no" }
                 );
+            }
+        }
+        Commands::Models { json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(bare_spec::DEFAULT_MODELS)?);
+            } else {
+                // Best-effort check against local bared for already-pulled status
+                let pulled: std::collections::HashSet<String> =
+                    uds_json::<_, Vec<ImageRecord>>(&sock, Method::GET, "/v1/images", None::<&()>)
+                        .await
+                        .map(|v| v.into_iter().map(|i| i.reference).collect())
+                        .unwrap_or_default();
+                println!(
+                    "{:<16} {:<12} {:<9} {:<5} {:<8} {:<40}",
+                    "ALIAS", "QUANT", "SIZE", "CTX", "STATUS", "REFERENCE"
+                );
+                for m in bare_spec::DEFAULT_MODELS {
+                    let st = if pulled.contains(m.reference) {
+                        "pulled"
+                    } else {
+                        m.status
+                    };
+                    println!(
+                        "{:<16} {:<12} {:<9} {:<5} {:<8} {:<40}",
+                        m.alias, m.quant, m.size, m.ctx, st, m.reference
+                    );
+                }
+                println!("\nPull any model with:  bare pull <alias>   (e.g. bare pull inkling-2-mini)");
             }
         }
         Commands::Rmi { reference } => {
