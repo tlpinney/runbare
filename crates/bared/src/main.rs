@@ -112,6 +112,11 @@ async fn main() -> Result<()> {
         .init();
     let data_dir = args.data_dir.unwrap_or_else(Store::default_root);
     let store = Arc::new(Store::open(&data_dir)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let socket_path = args.socket.unwrap_or_else(|| store.socket_path());
 
     if socket_path.exists() {
@@ -191,6 +196,11 @@ async fn main() -> Result<()> {
         .with_state(state);
 
     let uds = UnixListener::bind(&socket_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    }
     info!(
         socket = %socket_path.display(),
         platform = %Platform::current(),
