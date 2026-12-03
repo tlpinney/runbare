@@ -11,7 +11,8 @@ use bare_spec::{
 };
 use bare_store::Store;
 use bytes::Bytes;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -185,6 +186,15 @@ enum Commands {
 
     /// Show bare CLI and bared daemon versions
     Version,
+
+    /// Generate or install shell tab completions (zsh, bash, fish)
+    Completions {
+        /// Target shell (zsh, bash, fish, elvish, powershell)
+        shell: Shell,
+        /// Install completion script into your user shell completions directory
+        #[arg(long)]
+        install: bool,
+    },
 
     /// Update bare, bared, and bundled shims to the latest GitHub Release (SHA-256 verified)
     #[command(visible_alias = "upgrade")]
@@ -477,6 +487,39 @@ async fn main() -> Result<()> {
             match uds_json::<(), HealthResponse>(&sock, Method::GET, "/v1/health", None).await {
                 Ok(h) => println!("bared  v{} ({})", h.version, h.platform),
                 Err(_) => println!("bared  stopped"),
+            }
+        }
+        Commands::Completions { shell, install } => {
+            let mut cmd = Cli::command();
+            if install {
+                let home = std::env::var("HOME").context("HOME environment variable is not set")?;
+                let home = PathBuf::from(home);
+                let (dest, setup_hint) = match shell {
+                    Shell::Zsh => (
+                        home.join(".zsh/completions/_bare"),
+                        "Ensure ~/.zshrc has:\n  fpath=(~/.zsh/completions $fpath)\n  autoload -Uz compinit && compinit",
+                    ),
+                    Shell::Bash => (
+                        home.join(".local/share/bash-completion/completions/bare"),
+                        "Open a new bash shell (or run `source ~/.local/share/bash-completion/completions/bare`).",
+                    ),
+                    Shell::Fish => (
+                        home.join(".config/fish/completions/bare.fish"),
+                        "Open a new fish shell to activate completions.",
+                    ),
+                    other => {
+                        bail!("--install is supported for zsh, bash, and fish (got {other}); pipe `bare completions {other}` to your shell config instead");
+                    }
+                };
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut file = std::fs::File::create(&dest)?;
+                clap_complete::generate(shell, &mut cmd, "bare", &mut file);
+                println!("Installed {shell} completions to {}", dest.display());
+                println!("{setup_hint}");
+            } else {
+                clap_complete::generate(shell, &mut cmd, "bare", &mut std::io::stdout());
             }
         }
         Commands::Update {

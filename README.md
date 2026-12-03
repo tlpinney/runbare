@@ -81,6 +81,24 @@ bare service logs         # view daemon logs
      bare-shim-hvf (macOS)         bare-shim-kvm (Linux)
 ```
 
+## Shell Completions (zsh & bash)
+
+Generate or install tab-completion scripts directly from `bare`:
+
+```bash
+# zsh (recommended: installs ~/.zsh/completions/_bare)
+bare completions zsh --install
+# Make sure ~/.zshrc includes:
+#   fpath=(~/.zsh/completions $fpath)
+#   autoload -Uz compinit && compinit
+
+# bash (installs ~/.local/share/bash-completion/completions/bare)
+bare completions bash --install
+
+# Or load dynamically in ~/.bashrc:
+source <(bare completions bash)
+```
+
 ## Pi Coding Agent Integration (`pi-runbare`)
 
 Use local `runbare` models (`inkling-2-mini`, `qwen3-4b`, and any pulled image) directly inside [Pi](https://pi.dev) with [**`pi-runbare`**](https://github.com/tlpinney/pi-runbare):
