@@ -334,6 +334,7 @@ struct MeteredStream<S> {
     first_token_at: Option<Instant>,
     streamed_tokens: u64,
     prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
     reported_tokens: Option<u64>,
     tokenize_ms: Option<f64>,
     prefill_ms: Option<f64>,
@@ -373,6 +374,7 @@ impl<S> MeteredStream<S> {
             first_token_at: None,
             streamed_tokens: 0,
             prompt_tokens: None,
+            cached_tokens: None,
             reported_tokens: None,
             tokenize_ms: None,
             prefill_ms: None,
@@ -423,6 +425,9 @@ impl<S> MeteredStream<S> {
             }
             if let Some(x) = t.get("majflt").and_then(|v| v.as_u64()) {
                 self.majflt = Some(x);
+            }
+            if let Some(x) = t.get("cached_tokens").and_then(|v| v.as_u64()) {
+                self.cached_tokens = Some(x);
             }
         }
     }
@@ -531,6 +536,7 @@ impl<S> MeteredStream<S> {
             decode_ms: decode_ms.map(|v| (v * 10.0).round() / 10.0),
             total_ms: (total_ms * 10.0).round() / 10.0,
             prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
             completion_tokens: tokens,
             think_tokens: self.think_tokens,
             content_tokens: self.content_tokens,

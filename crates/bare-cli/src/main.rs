@@ -1,6 +1,7 @@
 mod bench;
 mod chat;
 mod doctor;
+mod profile;
 mod service;
 mod top;
 
@@ -203,6 +204,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Attach zero-overhead mmap flight-recorder probes to a running VM (eBPF-style live trace + Perfetto export)
+    Profile(profile::ProfileArgs),
 
     /// Show bare CLI and bared daemon versions
     Version,
@@ -585,9 +589,10 @@ async fn main() -> Result<()> {
                     Some(tps) if tps > 0.0 => format!("{:.1} tok/s", tps),
                     _ => "-".into(),
                 };
-                let toks_s = match t.prompt_tokens {
-                    Some(p) => format!("{p}->{}", t.completion_tokens),
-                    None => format!("{}", t.completion_tokens),
+                let toks_s = match (t.prompt_tokens, t.cached_tokens) {
+                    (Some(p), Some(c)) if c > 0 => format!("{p}({c}c)->{}", t.completion_tokens),
+                    (Some(p), _) => format!("{p}->{}", t.completion_tokens),
+                    _ => format!("{}", t.completion_tokens),
                 };
                 let majflt_s = match t.majflt {
                     Some(n) if n > 0 => format!("{n}!"),
@@ -637,6 +642,9 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::Profile(args) => {
+            profile::run(args, &sock).await?;
         }
         Commands::Version => {
             println!("bare   v{}", env!("CARGO_PKG_VERSION"));

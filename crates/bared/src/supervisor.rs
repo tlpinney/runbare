@@ -120,8 +120,10 @@ impl ShimSupervisor {
         let log_out = File::create(&log_path)?;
         let log_err = log_out.try_clone()?;
 
+        let ring_path = bundle_dir.join("telemetry.ring");
         let mut cmd = build_shim_command(&shim_path, &spec, &spec_path);
-        cmd.stdout(Stdio::from(log_out))
+        cmd.env("BARE_TELEMETRY_RING", &ring_path)
+            .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err))
             .stdin(Stdio::null());
 
@@ -335,9 +337,9 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         if let Some(tok) = &spec.tokenizer_path {
             cmd.arg("--tokenizer").arg(tok);
         }
-        if spec.config.use_spec {
-            cmd.arg("--draft-n").arg("1");
-        }
+        // Default to draft-n=0 on inkling2: sparse top-8/128 MoE decode is faster without
+        // speculative verify overhead (~30 tok/s vs ~21 tok/s on M4) and enables exact KV prefix caching.
+        cmd.arg("--draft-n").arg("0");
     } else if fname.contains("qwen3-turbo-vm") || fname == "bare-shim-hvf" {
         cmd.arg("--serve")
             .arg(spec.listen_port.to_string())
