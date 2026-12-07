@@ -770,7 +770,9 @@ final class Qwen4Engine {
     let psoHadPre: MTLComputePipelineState
     let psoHadPre4: MTLComputePipelineState
     let psoHadPost: MTLComputePipelineState
+    let psoHadPostSplitK: MTLComputePipelineState
     let psoEXL3Gemv: [Int: MTLComputePipelineState]
+    let psoEXL3GemvSplitK: [Int: MTLComputePipelineState]
     let psoEXL3Ws4: [Int: MTLComputePipelineState]
     let psoEXL3Mma64: MTLComputePipelineState
     let psoMoERouter: MTLComputePipelineState
@@ -990,18 +992,22 @@ final class Qwen4Engine {
         psoHadPre        = try mk("k_had128_pre")
         psoHadPre4       = try mk("k_had128_pre_pack4")
         psoHadPost       = try mk("k_had128_post")
+        psoHadPostSplitK = try mk("k_had128_post_splitk")
         let modePairs: [(Int, String)] = [
             (0, "20_mul1"), (1, "25_mul1"), (2, "30_mul1"), (3, "40_mul1"), (4, "60_mul1"), (5, "35_mul1"), (6, "50_mul1"), (7, "70_mul1"), (8, "80_mul1"),
             (16, "20_mcg"), (17, "25_mcg"), (18, "30_mcg"), (19, "40_mcg"), (20, "60_mcg"), (21, "35_mcg"), (22, "50_mcg"), (23, "70_mcg"), (24, "80_mcg"),
         ]
         var gemvMap: [Int: MTLComputePipelineState] = [:]
+        var gemvSkMap: [Int: MTLComputePipelineState] = [:]
         var ws4Map: [Int: MTLComputePipelineState] = [:]
         for (m, sfx) in modePairs {
-            gemvMap[m] = try mk("k_exl3_gemv_\(sfx)")
-            ws4Map[m]  = try mk("k_exl3_ws4_\(sfx)")
+            gemvMap[m]   = try mk("k_exl3_gemv_\(sfx)")
+            gemvSkMap[m] = try mk("k_exl3_gemv_splitk_\(sfx)")
+            ws4Map[m]    = try mk("k_exl3_ws4_\(sfx)")
         }
-        psoEXL3Gemv      = gemvMap
-        psoEXL3Ws4       = ws4Map
+        psoEXL3Gemv       = gemvMap
+        psoEXL3GemvSplitK = gemvSkMap
+        psoEXL3Ws4        = ws4Map
         psoEXL3Mma64     = try mk("k_exl3_mma64")
         psoMoERouter     = try mk("k_moe_router_topk")
         psoMoEHadPre     = try mk("k_moe_had128_pre")
@@ -1519,17 +1525,50 @@ final class Qwen4Engine {
             enc.dispatchThreadgroups(MTLSize(width: K / 128, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-            enc.setComputePipelineState(psoEXL3Gemv[lin.mode]!)
-            bind(enc, lin.t, 0)
-            bind(enc, lin.svh, 1)
-            enc.setBuffer(bufXh, offset: 0, index: 2)
-            enc.setBuffer(y, offset: yOff, index: 3)
-            enc.setBytes(&uN, length: 4, index: 4)
-            enc.setBytes(&uK, length: 4, index: 5)
-            enc.setBytes(&uColOff, length: 4, index: 6)
-            enc.setBytes(&uAdd, length: 4, index: 7)
-            enc.dispatchThreadgroups(MTLSize(width: N / 128, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            let nBlocks = N / 128
+            let kTiles  = K / 16
+            var splitK  = 1
+            if nBlocks <= 16 && kTiles >= 32 {
+                if nBlocks <= 4      { splitK = min(8, kTiles / 8) }
+                else if nBlocks <= 8 { splitK = min(4, kTiles / 8) }
+                else                 { splitK = min(2, kTiles / 8) }
+                if splitK < 2 { splitK = 1 }
+            }
+            if splitK > 1 {
+                var uSplitK = UInt32(splitK)
+                enc.setComputePipelineState(psoEXL3GemvSplitK[lin.mode]!)
+                bind(enc, lin.t, 0)
+                enc.setBuffer(bufXh, offset: 0, index: 1)
+                enc.setBuffer(bufYraw, offset: 0, index: 2)
+                enc.setBytes(&uN, length: 4, index: 3)
+                enc.setBytes(&uK, length: 4, index: 4)
+                enc.setBytes(&uSplitK, length: 4, index: 5)
+                enc.dispatchThreadgroups(MTLSize(width: nBlocks, height: splitK, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+                enc.setComputePipelineState(psoHadPostSplitK)
+                enc.setBuffer(bufYraw, offset: 0, index: 0)
+                bind(enc, lin.svh, 1)
+                enc.setBuffer(y, offset: yOff, index: 2)
+                enc.setBytes(&uN, length: 4, index: 3)
+                enc.setBytes(&uSplitK, length: 4, index: 4)
+                enc.setBytes(&uColOff, length: 4, index: 5)
+                enc.setBytes(&uAdd, length: 4, index: 6)
+                enc.dispatchThreadgroups(MTLSize(width: nBlocks, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            } else {
+                enc.setComputePipelineState(psoEXL3Gemv[lin.mode]!)
+                bind(enc, lin.t, 0)
+                bind(enc, lin.svh, 1)
+                enc.setBuffer(bufXh, offset: 0, index: 2)
+                enc.setBuffer(y, offset: yOff, index: 3)
+                enc.setBytes(&uN, length: 4, index: 4)
+                enc.setBytes(&uK, length: 4, index: 5)
+                enc.setBytes(&uColOff, length: 4, index: 6)
+                enc.setBytes(&uAdd, length: 4, index: 7)
+                enc.dispatchThreadgroups(MTLSize(width: nBlocks, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
         } else if B <= 4 {
             enc.setComputePipelineState(psoHadPre4)
             enc.setBuffer(x, offset: xOff, index: 0)
