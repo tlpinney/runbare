@@ -871,7 +871,7 @@ public:
     float*    d_injW = nullptr;
     float*    d_blockOut = nullptr;
     __half*   d_Xh = nullptr;
-    half4_t*  d_Xh4 = nullptr;
+    uint64_t* d_Xh4 = nullptr;
     float*    d_Yraw = nullptr;
 
     __half*   d_pleEmb = nullptr;
@@ -1066,7 +1066,7 @@ public:
         int maxPrefillN = std::max(qkvStride, std::max(inStride, std::max(H, sharedInter)));
         size_t yrawElems = std::max((size_t)MAX_B * maxPrefillN, (size_t)16u * MAX_M * 4096u);
         d_Xh       = allocZero<__half>((size_t)MAX_B * maxK);
-        d_Xh4      = allocZero<half4_t>(maxK);
+        d_Xh4      = allocZero<uint64_t>(maxK);
         d_Yraw     = allocZero<float>(yrawElems);
 
         d_pleEmb       = allocZero<__half>((size_t)MAX_B * cfg.ple_embed_dim);

@@ -22,13 +22,13 @@ void rb_qwen4_f16_gemv_f32(
     float scale, uint32_t act, cudaStream_t stream);
 
 void rb_qwen4_dense_f32(
-    const void* W, const float* scales, int isQ8,
+    const void* W, const void* scales, int isQ8,
     const void* X, float* Y,
     int B, int N, int K, int outStride, int outColOff,
     float scale, uint32_t act, cudaStream_t stream);
 
 void rb_qwen4_dense_f16(
-    const void* W, const float* scales, int isQ8,
+    const void* W, const void* scales, int isQ8,
     const void* X, void* Y,
     int B, int N, int K,
     float scale, uint32_t act, cudaStream_t stream);
@@ -52,7 +52,7 @@ void rb_qwen4_hc_grouped_rmsnorm(
     int B, int H, int hc, float eps, cudaStream_t stream);
 
 void rb_qwen4_hc_up_mean_q8(
-    const int8_t* upW, const float* upS,
+    const int8_t* upW, const void* upS,
     const void* hcMid, const void* hNorm, void* mixed,
     int B, int H, int hcLR, int hc, cudaStream_t stream);
 
@@ -90,7 +90,7 @@ void rb_qwen4_gdn_conv_silu(
     int B, int convDim, int inStride, uint32_t commitState, cudaStream_t stream);
 
 void rb_qwen4_gdn_prep_qk_gb(
-    const float* convOut, const float* inAll,
+    float* convOut, const float* inAll,
     const float* aLog, const float* dtBias,
     float* gDst, float* betaDst,
     int B, int Hk, int Hv, int convDim, int inStride, int abOff,
@@ -177,13 +177,13 @@ void rb_qwen4_moe_exl3_gemv(
 
 void rb_qwen4_moe_group_batch(
     const uint32_t* topkIds, uint32_t* uExpId, uint32_t* uCnt,
-    uint32_t* uSlots, uint32_t* uTotal,
+    void* uSlots, uint32_t* uTotal,
     int cntB, int topK, cudaStream_t stream);
 
 void rb_qwen4_moe_exl3_dedup(
     const uint32_t* W, const void* svh, const uint32_t* expMeta,
     const uint32_t* uExpId, const uint32_t* uCnt,
-    const uint32_t* uSlots, const uint32_t* uTotal,
+    const void* uSlots, const uint32_t* uTotal,
     const void* xh, float* y,
     int mode, int isMcg, int N, int K, int numExp, uint32_t pidx,
     int maxSlots, cudaStream_t stream);

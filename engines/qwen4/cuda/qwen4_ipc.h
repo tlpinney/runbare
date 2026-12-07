@@ -11,12 +11,25 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <signal.h>
+#include <chrono>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <unordered_set>
+
+struct SampleParams {
+    float temperature = 0.0f;
+    float topP = 0.95f;
+    int topK = 20;
+    float presencePenalty = 0.0f;
+};
+
+static double ipcNowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
 
 static bool ipcWriteAll(int fd, const char* data, size_t len) {
     size_t sent = 0;
@@ -109,7 +122,7 @@ static void runQwen4UnixIPCServer(
         }
 
         JsonParser jp{line.data(), line.data() + line.size()};
-        JVal req = jp.parse_val();
+        JVal req = jp.parse();
         if (req.type != JVal::JOBJ || req.obj.find("prompt") == req.obj.end()) {
             ipcWriteLine(cfd, "{\"error\":\"invalid engine request JSON\"}");
             ::close(cfd);
@@ -123,15 +136,15 @@ static void runQwen4UnixIPCServer(
         int topK = req.obj.count("top_k") ? (int)req.obj["top_k"].nval : 20;
         int draftK = req.obj.count("draft_k") ? (int)req.obj["draft_k"].nval : defaultDraftK;
 
-        double tTok0 = now_ms();
+        double tTok0 = ipcNowMs();
         std::vector<int> promptIds = tokenizer.encode(prompt);
-        double tokMs = now_ms() - tTok0;
+        double tokMs = ipcNowMs() - tTok0;
 
         engine.resetState();
         SampleParamsT sp{temp, topP, topK, 0.0f};
         auto [firstTok, pfMs] = engine.prefill(promptIds, draftK > 0, sp);
 
-        double tDec0 = now_ms();
+        double tDec0 = ipcNowMs();
         std::vector<int> outToks;
         std::string utf8Buf;
         bool hitEos = false;
@@ -159,7 +172,7 @@ static void runQwen4UnixIPCServer(
             ipcWriteLine(cfd, "{\"t\":" + jsonEscape(utf8Buf) + "}");
         }
 
-        double decMs = now_ms() - tDec0;
+        double decMs = ipcNowMs() - tDec0;
         int gen = (int)outToks.size();
         double decTps = (gen > 1 && decMs > 1e-3) ? (double)(gen - 1) / (decMs / 1000.0) : 0.0;
         double pfTps = (pfMs > 1e-3) ? (double)promptIds.size() / (pfMs / 1000.0) : 0.0;
