@@ -780,6 +780,8 @@ final class Qwen4Engine {
     let psoMoEHadPreGU: MTLComputePipelineState
     let psoMoEGemvMap: [Int: MTLComputePipelineState]
     let psoMoEGemvGUMap: [Int: MTLComputePipelineState]
+    let psoMoEGemvGUSplitKMap: [Int: MTLComputePipelineState]
+    let psoMoEPostGUSwiGLUHadPre: MTLComputePipelineState
     let psoMoEGroupBatch: MTLComputePipelineState
     let psoMoEDedup20: MTLComputePipelineState
     let psoMoEDedup25: MTLComputePipelineState
@@ -1015,16 +1017,20 @@ final class Qwen4Engine {
         let moeModes: [(Int, String)] = [(0, "20"), (1, "25"), (2, "30"), (3, "40"), (5, "35"), (18, "30_mcg"), (19, "40_mcg"), (24, "80_mcg")]
         var mGemv: [Int: MTLComputePipelineState] = [:]
         var mGemvGU: [Int: MTLComputePipelineState] = [:]
+        var mGemvGUSk: [Int: MTLComputePipelineState] = [:]
         var mWorkGU: [Int: MTLComputePipelineState] = [:]
         var mWork: [Int: MTLComputePipelineState] = [:]
         for (m, sfx) in moeModes {
-            mGemv[m]   = try mk("k_moe_exl3_gemv_\(sfx)")
-            mGemvGU[m] = try mk("k_moe_exl3_gemv_gu_\(sfx)")
-            mWorkGU[m] = try mk("k_moe_exl3_work_gu_\(sfx)")
-            mWork[m]   = try mk("k_moe_exl3_work_\(sfx)")
+            mGemv[m]     = try mk("k_moe_exl3_gemv_\(sfx)")
+            mGemvGU[m]   = try mk("k_moe_exl3_gemv_gu_\(sfx)")
+            mGemvGUSk[m] = try mk("k_moe_exl3_gemv_gu_splitk_\(sfx)")
+            mWorkGU[m]   = try mk("k_moe_exl3_work_gu_\(sfx)")
+            mWork[m]     = try mk("k_moe_exl3_work_\(sfx)")
         }
-        psoMoEGemvMap    = mGemv
-        psoMoEGemvGUMap  = mGemvGU
+        psoMoEGemvMap            = mGemv
+        psoMoEGemvGUMap          = mGemvGU
+        psoMoEGemvGUSplitKMap    = mGemvGUSk
+        psoMoEPostGUSwiGLUHadPre = try mk("k_moe_post_gu_swiglu_had128_pre")
         psoMoEGroupBatch = try mk("k_moe_group_batch")
         psoMoEDedup20    = try mk("k_moe_exl3_dedup_20")
         psoMoEDedup25    = try mk("k_moe_exl3_dedup_25")
@@ -1837,27 +1843,27 @@ final class Qwen4Engine {
             enc.dispatchThreadgroups(MTLSize(width: H / 128, height: 2 * topK, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-            enc.setComputePipelineState(psoMoEGemvGUMap[moe.expGateMode]!)
-            bind(enc, moe.expGateT, 0); bind(enc, moe.expGateSvh, 1)
-            bind(enc, moe.expUpT, 2);   bind(enc, moe.expUpSvh, 3)
-            bind(enc, moe.expMeta, 4);  enc.setBuffer(bufTopkIds, offset: 0, index: 5)
-            enc.setBuffer(bufMoeXh, offset: 0, index: 6); enc.setBuffer(bufMoeXhU, offset: 0, index: 7)
-            enc.setBuffer(bufMoeG, offset: 0, index: 8);  enc.setBuffer(bufMoeU, offset: 0, index: 9)
-            enc.setBytes(&uN_I, length: 4, index: 10); enc.setBytes(&uK_H, length: 4, index: 11)
-            enc.setBytes(&uTopK, length: 4, index: 12); enc.setBytes(&uNumExp, length: 4, index: 13)
-            enc.dispatchThreadgroups(MTLSize(width: moeInter / 128, height: 2 * topK, depth: 1),
+            let guSplitK = 4
+            var uSplitK = UInt32(guSplitK)
+            enc.setComputePipelineState(psoMoEGemvGUSplitKMap[moe.expGateMode]!)
+            bind(enc, moe.expGateT, 0); bind(enc, moe.expUpT, 1)
+            bind(enc, moe.expMeta, 2);  enc.setBuffer(bufTopkIds, offset: 0, index: 3)
+            enc.setBuffer(bufMoeXh, offset: 0, index: 4); enc.setBuffer(bufMoeXhU, offset: 0, index: 5)
+            enc.setBuffer(bufMoeG, offset: 0, index: 6);  enc.setBuffer(bufMoeU, offset: 0, index: 7)
+            enc.setBytes(&uN_I, length: 4, index: 8); enc.setBytes(&uK_H, length: 4, index: 9)
+            enc.setBytes(&uTopK, length: 4, index: 10); enc.setBytes(&uNumExp, length: 4, index: 11)
+            enc.setBytes(&uSplitK, length: 4, index: 12)
+            enc.dispatchThreadgroups(MTLSize(width: moeInter / 128, height: 2 * topK, depth: guSplitK),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-            var uMoeActCnt = UInt32(topK * moeInter)
-            enc.setComputePipelineState(psoSwiGLUPair)
-            enc.setBuffer(bufMoeG, offset: 0, index: 0); enc.setBuffer(bufMoeU, offset: 0, index: 1); enc.setBuffer(bufMoeAct, offset: 0, index: 2)
-            enc.setBytes(&uMoeActCnt, length: 4, index: 3)
-            enc.dispatchThreads(MTLSize(width: topK * moeInter, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.setComputePipelineState(psoMoEPostGUSwiGLUHadPre)
+            enc.setBuffer(bufMoeG, offset: 0, index: 0); enc.setBuffer(bufMoeU, offset: 0, index: 1)
+            bind(enc, moe.expGateSvh, 2); bind(enc, moe.expUpSvh, 3); bind(enc, moe.expDownSuh, 4)
+            enc.setBuffer(bufTopkIds, offset: 0, index: 5); enc.setBuffer(bufMoeXh, offset: 0, index: 6)
+            enc.setBytes(&uN_I, length: 4, index: 7); enc.setBytes(&uSplitK, length: 4, index: 8)
+            enc.dispatchThreadgroups(MTLSize(width: moeInter / 128, height: topK, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-            enc.setComputePipelineState(psoMoEHadPre)
-            enc.setBuffer(bufMoeAct, offset: 0, index: 0); bind(enc, moe.expDownSuh, 1); enc.setBuffer(bufTopkIds, offset: 0, index: 2); enc.setBuffer(bufMoeXh, offset: 0, index: 3)
-            enc.setBytes(&uN_I, length: 4, index: 4); enc.setBytes(&uTopK, length: 4, index: 5); enc.setBytes(&uPer1, length: 4, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: moeInter / 128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
             enc.setComputePipelineState(moeGemvPSO(moe.expDownMode))
             bind(enc, moe.expDownT, 0); bind(enc, moe.expDownSvh, 1); bind(enc, moe.expMeta, 2); enc.setBuffer(bufTopkIds, offset: 0, index: 3); enc.setBuffer(bufMoeXh, offset: 0, index: 4); enc.setBuffer(bufMoeDown, offset: 0, index: 5)
             enc.setBytes(&uK_H, length: 4, index: 6); enc.setBytes(&uN_I, length: 4, index: 7); enc.setBytes(&uTopK, length: 4, index: 8); enc.setBytes(&uNumExp, length: 4, index: 9); enc.setBytes(&uP2, length: 4, index: 10)
@@ -2683,35 +2689,41 @@ final class Qwen4Engine {
             }
             tMoERouted += timeEnc { enc in
                 var uK_H = UInt32(H), uN_I = UInt32(moeInter), uTopK = UInt32(topK), uNumExp = UInt32(numExp)
-                var uPer0: UInt32 = 0, uPer1: UInt32 = 1, uP0: UInt32 = 0, uP1: UInt32 = 1, uP2: UInt32 = 2
+                var uP2: UInt32 = 2, uSplitK: UInt32 = 4
                 for layer in layers {
                     let moe = layer.moe
-                    enc.setComputePipelineState(psoMoEHadPre)
-                    enc.setBuffer(bufMixed, offset: 0, index: 0); bind(enc, moe.expGateSuh, 1); enc.setBuffer(bufTopkIds, offset: 0, index: 2); enc.setBuffer(bufMoeXh, offset: 0, index: 3)
-                    enc.setBytes(&uK_H, length: 4, index: 4); enc.setBytes(&uTopK, length: 4, index: 5); enc.setBytes(&uPer0, length: 4, index: 6)
-                    enc.dispatchThreadgroups(MTLSize(width: H/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                    enc.setComputePipelineState(moeGemvPSO(moe.expGateMode))
-                    bind(enc, moe.expGateT, 0); bind(enc, moe.expGateSvh, 1); bind(enc, moe.expMeta, 2); enc.setBuffer(bufTopkIds, offset: 0, index: 3); enc.setBuffer(bufMoeXh, offset: 0, index: 4); enc.setBuffer(bufMoeG, offset: 0, index: 5)
-                    enc.setBytes(&uN_I, length: 4, index: 6); enc.setBytes(&uK_H, length: 4, index: 7); enc.setBytes(&uTopK, length: 4, index: 8); enc.setBytes(&uNumExp, length: 4, index: 9); enc.setBytes(&uP0, length: 4, index: 10)
-                    enc.dispatchThreadgroups(MTLSize(width: moeInter/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    enc.setComputePipelineState(psoMoEHadPreGU)
+                    enc.setBuffer(bufMixed, offset: 0, index: 0)
+                    bind(enc, moe.expGateSuh, 1); bind(enc, moe.expUpSuh, 2)
+                    enc.setBuffer(bufTopkIds, offset: 0, index: 3)
+                    enc.setBuffer(bufMoeXh, offset: 0, index: 4); enc.setBuffer(bufMoeXhU, offset: 0, index: 5)
+                    enc.setBytes(&uK_H, length: 4, index: 6); enc.setBytes(&uTopK, length: 4, index: 7)
+                    enc.dispatchThreadgroups(MTLSize(width: H / 128, height: 2 * topK, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-                    enc.setComputePipelineState(psoMoEHadPre)
-                    enc.setBuffer(bufMixed, offset: 0, index: 0); bind(enc, moe.expUpSuh, 1); enc.setBuffer(bufTopkIds, offset: 0, index: 2); enc.setBuffer(bufMoeXh, offset: 0, index: 3)
-                    enc.setBytes(&uK_H, length: 4, index: 4); enc.setBytes(&uTopK, length: 4, index: 5); enc.setBytes(&uPer0, length: 4, index: 6)
-                    enc.dispatchThreadgroups(MTLSize(width: H/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                    enc.setComputePipelineState(moeGemvPSO(moe.expUpMode))
-                    bind(enc, moe.expUpT, 0); bind(enc, moe.expUpSvh, 1); bind(enc, moe.expMeta, 2); enc.setBuffer(bufTopkIds, offset: 0, index: 3); enc.setBuffer(bufMoeXh, offset: 0, index: 4); enc.setBuffer(bufMoeU, offset: 0, index: 5)
-                    enc.setBytes(&uN_I, length: 4, index: 6); enc.setBytes(&uK_H, length: 4, index: 7); enc.setBytes(&uTopK, length: 4, index: 8); enc.setBytes(&uNumExp, length: 4, index: 9); enc.setBytes(&uP1, length: 4, index: 10)
-                    enc.dispatchThreadgroups(MTLSize(width: moeInter/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    enc.setComputePipelineState(psoMoEGemvGUSplitKMap[moe.expGateMode]!)
+                    bind(enc, moe.expGateT, 0); bind(enc, moe.expUpT, 1)
+                    bind(enc, moe.expMeta, 2);  enc.setBuffer(bufTopkIds, offset: 0, index: 3)
+                    enc.setBuffer(bufMoeXh, offset: 0, index: 4); enc.setBuffer(bufMoeXhU, offset: 0, index: 5)
+                    enc.setBuffer(bufMoeG, offset: 0, index: 6);  enc.setBuffer(bufMoeU, offset: 0, index: 7)
+                    enc.setBytes(&uN_I, length: 4, index: 8); enc.setBytes(&uK_H, length: 4, index: 9)
+                    enc.setBytes(&uTopK, length: 4, index: 10); enc.setBytes(&uNumExp, length: 4, index: 11)
+                    enc.setBytes(&uSplitK, length: 4, index: 12)
+                    enc.dispatchThreadgroups(MTLSize(width: moeInter / 128, height: 2 * topK, depth: 4),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-                    enc.setComputePipelineState(psoMoEHadPre)
-                    enc.setBuffer(bufMoeAct, offset: 0, index: 0); bind(enc, moe.expDownSuh, 1); enc.setBuffer(bufTopkIds, offset: 0, index: 2); enc.setBuffer(bufMoeXh, offset: 0, index: 3)
-                    enc.setBytes(&uN_I, length: 4, index: 4); enc.setBytes(&uTopK, length: 4, index: 5); enc.setBytes(&uPer1, length: 4, index: 6)
-                    enc.dispatchThreadgroups(MTLSize(width: moeInter/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    enc.setComputePipelineState(psoMoEPostGUSwiGLUHadPre)
+                    enc.setBuffer(bufMoeG, offset: 0, index: 0); enc.setBuffer(bufMoeU, offset: 0, index: 1)
+                    bind(enc, moe.expGateSvh, 2); bind(enc, moe.expUpSvh, 3); bind(enc, moe.expDownSuh, 4)
+                    enc.setBuffer(bufTopkIds, offset: 0, index: 5); enc.setBuffer(bufMoeXh, offset: 0, index: 6)
+                    enc.setBytes(&uN_I, length: 4, index: 7); enc.setBytes(&uSplitK, length: 4, index: 8)
+                    enc.dispatchThreadgroups(MTLSize(width: moeInter / 128, height: topK, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+
                     enc.setComputePipelineState(moeGemvPSO(moe.expDownMode))
                     bind(enc, moe.expDownT, 0); bind(enc, moe.expDownSvh, 1); bind(enc, moe.expMeta, 2); enc.setBuffer(bufTopkIds, offset: 0, index: 3); enc.setBuffer(bufMoeXh, offset: 0, index: 4); enc.setBuffer(bufMoeDown, offset: 0, index: 5)
                     enc.setBytes(&uK_H, length: 4, index: 6); enc.setBytes(&uN_I, length: 4, index: 7); enc.setBytes(&uTopK, length: 4, index: 8); enc.setBytes(&uNumExp, length: 4, index: 9); enc.setBytes(&uP2, length: 4, index: 10)
-                    enc.dispatchThreadgroups(MTLSize(width: H/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    enc.dispatchThreadgroups(MTLSize(width: H / 128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 }
             }
             tLM += timeEnc { enc in
