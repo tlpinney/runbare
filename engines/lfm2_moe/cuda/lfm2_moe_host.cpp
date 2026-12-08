@@ -315,7 +315,7 @@ struct LFM2MoEEngine {
     int32_t*  d_partIdx = nullptr;
     int32_t*  d_outIds  = nullptr;
 
-    std::vector<uint16_t*> convStates, fullK, fullV;
+    std::vector<uint16_t*> convStates, convRollBufs, fullK, fullV;
 
     // Live token history + GPU system-prompt prefix snapshot for O(1) multi-turn / new-thread reuse
     std::vector<int32_t> liveTokens;
@@ -398,7 +398,10 @@ struct LFM2MoEEngine {
         d_partIdx = (int32_t*)rb_lfm2_alloc((size_t)MAX_B * numLMHeadTG * sizeof(int32_t));
         d_outIds  = (int32_t*)rb_lfm2_alloc(MAX_B * sizeof(int32_t));
 
-        for (int i = 0; i < 18; ++i) convStates.push_back((uint16_t*)rb_lfm2_alloc(convStateLen * D * 2));
+        for (int i = 0; i < 18; ++i) {
+            convStates.push_back((uint16_t*)rb_lfm2_alloc(convStateLen * D * 2));
+            convRollBufs.push_back((uint16_t*)rb_lfm2_alloc((convStateLen + 8) * D * 2));
+        }
         for (int i = 0; i < 6; ++i) {
             fullK.push_back((uint16_t*)rb_lfm2_alloc((size_t)ctxCap * Hkv * dh * 2));
             fullV.push_back((uint16_t*)rb_lfm2_alloc((size_t)ctxCap * Hkv * dh * 2));
@@ -416,6 +419,7 @@ struct LFM2MoEEngine {
         rb_lfm2_free(d_topkIds); rb_lfm2_free(d_topkW); rb_lfm2_free(d_moeAct);
         rb_lfm2_free(d_partVal); rb_lfm2_free(d_partIdx); rb_lfm2_free(d_outIds);
         for (auto* p : convStates) rb_lfm2_free(p);
+        for (auto* p : convRollBufs) rb_lfm2_free(p);
         for (auto* p : fullK) rb_lfm2_free(p);
         for (auto* p : fullV) rb_lfm2_free(p);
         for (auto* p : sysConvSnap) rb_lfm2_free(p);
@@ -515,7 +519,7 @@ struct LFM2MoEEngine {
         return tok;
     }
 
-    int32_t forward_chunk(const std::vector<int32_t>& tokens, bool computeLastLogit) {
+    std::vector<int32_t> forward_chunk_ex(const std::vector<int32_t>& tokens, bool computeLastLogit, bool verifyAllLogits, bool commitConv = true) {
         uint32_t B = (uint32_t)tokens.size();
         rb_lfm2_memcpy_h2d(d_tokIds, tokens.data(), B * sizeof(int32_t));
         rb_lfm2_embed_q6(embed.w, embed.sb, d_tokIds, d_X, B, D);
@@ -525,7 +529,7 @@ struct LFM2MoEEngine {
             const auto& L = layers[li];
             if (L.isConv) {
                 rb_lfm2_linear_q4(ctx, L.convIn.w, L.convIn.sb, d_H, d_convP, B, L.convIn.outDim, L.convIn.inDim);
-                rb_lfm2_short_conv3(d_convP, convStates[L.subIdx], L.convW, d_attnOut, D, B);
+                rb_lfm2_short_conv3(d_convP, convStates[L.subIdx], L.convW, d_attnOut, D, B, commitConv ? 1u : 0u, convRollBufs[L.subIdx]);
                 rb_lfm2_linear_q4(ctx, L.convOut.w, L.convOut.sb, d_attnOut, d_subOut, B, L.convOut.outDim, L.convOut.inDim);
             } else {
                 rb_lfm2_linear_q4(ctx, L.qProj.w, L.qProj.sb, d_H, d_qRaw, B, L.qProj.outDim, L.qProj.inDim);
@@ -549,25 +553,80 @@ struct LFM2MoEEngine {
                 rb_lfm2_linear_q4(ctx, L.denseD.w, L.denseD.sb, d_actOut, d_subOut, B, D, FFN);
             } else {
                 rb_lfm2_moe_router_topk4(L.gateW, L.expertBias, d_H, d_topkIds, d_topkW, B, D, 1.0f);
-                rb_lfm2_moe_q4_gate_up_swiglu(L.moeG.w, L.moeG.sb, L.moeU.w, L.moeU.sb, d_H, d_topkIds, d_moeAct, B, moeInter, D);
-                rb_lfm2_moe_q4_down_reduce(L.moeD.w, L.moeD.sb, d_moeAct, d_topkIds, d_topkW, d_subOut, B, D, moeInter);
+                if (B > 8) {
+                    rb_lfm2_moe_q4_prefill(ctx, L.moeG.w, L.moeG.sb, L.moeU.w, L.moeU.sb, L.moeD.w, L.moeD.sb,
+                                           d_H, d_topkIds, d_topkW, d_subOut, B, D, moeInter);
+                } else {
+                    rb_lfm2_moe_q4_gate_up_swiglu(L.moeG.w, L.moeG.sb, L.moeU.w, L.moeU.sb, d_H, d_topkIds, d_moeAct, B, moeInter, D);
+                    rb_lfm2_moe_q4_down_reduce(L.moeD.w, L.moeD.sb, d_moeAct, d_topkIds, d_topkW, d_subOut, B, D, moeInter);
+                }
             }
 
             const uint16_t* nextNorm = (li + 1 < 24) ? layers[li + 1].opNorm : embNorm;
             rb_lfm2_add_rmsnorm(d_X, d_subOut, nextNorm, d_H, B, D, eps);
         }
 
-        pos += B;
-        liveTokens.insert(liveTokens.end(), tokens.begin(), tokens.end());
+        if (commitConv) {
+            pos += B;
+            liveTokens.insert(liveTokens.end(), tokens.begin(), tokens.end());
+        }
+        if (verifyAllLogits) {
+            rb_lfm2_lm_head_q6_argmax(embed.w, embed.sb, d_H, d_partVal, d_partIdx, d_outIds, B, V, D, numLMHeadTG);
+            rb_lfm2_sync();
+            std::vector<int32_t> out(B);
+            rb_lfm2_memcpy_d2h(out.data(), d_outIds, B * sizeof(int32_t));
+            return out;
+        }
         if (computeLastLogit) {
             rb_lfm2_lm_head_q6_argmax(embed.w, embed.sb, d_H + (size_t)(B - 1) * D, d_partVal, d_partIdx, d_outIds, 1, V, D, numLMHeadTG);
             rb_lfm2_sync();
             int32_t id = 0;
             rb_lfm2_memcpy_d2h(&id, d_outIds, sizeof(int32_t));
-            return id;
+            return {id};
         }
         rb_lfm2_sync();
-        return 0;
+        return {};
+    }
+
+    int32_t forward_chunk(const std::vector<int32_t>& tokens, bool computeLastLogit) {
+        auto r = forward_chunk_ex(tokens, computeLastLogit, false, true);
+        return r.empty() ? 0 : r[0];
+    }
+
+    void commit_conv_roll(const std::vector<int32_t>& acceptedToks) {
+        uint32_t n = (uint32_t)acceptedToks.size();
+        for (int i = 0; i < 18; ++i) {
+            rb_lfm2_memcpy_d2d(convStates[i], convRollBufs[i] + (size_t)n * D, convStateLen * D * 2);
+        }
+        pos += n;
+        liveTokens.insert(liveTokens.end(), acceptedToks.begin(), acceptedToks.end());
+    }
+
+    // Zero-training greedy-exact n-gram prompt-lookup drafter (n=4..2, up to 3 draft tokens)
+    std::vector<int32_t> draft_ngram(int32_t curTok, int maxDraft = 3) const {
+        const size_t len = liveTokens.size();
+        if (len < 3 || maxDraft <= 0) return {};
+        // Look for suffix [... liveTokens[len-n+1..len-1], curTok] in liveTokens
+        for (int n = 4; n >= 2; --n) {
+            if ((int)len < n) continue;
+            for (int i = (int)len - n - 1; i >= 0; --i) {
+                if (liveTokens[i + n - 1] != curTok) continue;
+                bool ok = true;
+                for (int k = 0; k < n - 1; ++k) {
+                    if (liveTokens[i + k] != liveTokens[len - (n - 1) + k]) { ok = false; break; }
+                }
+                if (ok && (size_t)(i + n) < len) {
+                    std::vector<int32_t> d;
+                    for (int j = 0; j < maxDraft && (size_t)(i + n + j) < len; ++j) {
+                        int32_t t = liveTokens[i + n + j];
+                        d.push_back(t);
+                        if (t == eosId) break;
+                    }
+                    if (!d.empty()) return d;
+                }
+            }
+        }
+        return {};
     }
 
     int32_t prefill(const std::vector<int32_t>& tokens, double& ms_out) {
@@ -585,21 +644,25 @@ struct LFM2MoEEngine {
 };
 
 int main(int argc, char** argv) {
-    std::string modelDir, prompt, unixSock;
+    std::string modelDir, weightsPath, tokenizerPath, prompt, unixSock;
     int benchN = 0, maxTokens = 128;
     uint32_t ctxCap = 4096;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) modelDir = argv[++i];
+        else if (a == "--weights" && i + 1 < argc) weightsPath = argv[++i];
+        else if (a == "--tokenizer" && i + 1 < argc) tokenizerPath = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--unix-sock" && i + 1 < argc) unixSock = argv[++i];
         else if (a == "--bench" && i + 1 < argc) benchN = atoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) maxTokens = atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) ctxCap = (uint32_t)atoi(argv[++i]);
     }
-    if (modelDir.empty()) {
-        fprintf(stderr, "Usage: runbare-lfm2-moe-cuda --model <model_dir> [--unix-sock <path> | --bench 512 | --prompt <text> --max-tokens 128] [--ctx 4096]\n");
+    if (weightsPath.empty() && !modelDir.empty()) weightsPath = modelDir + "/model.safetensors";
+    if (tokenizerPath.empty() && !modelDir.empty()) tokenizerPath = modelDir + "/tokenizer.json";
+    if (weightsPath.empty()) {
+        fprintf(stderr, "Usage: runbare-lfm2-moe-cuda (--model <dir> | --weights <safetensors> --tokenizer <tokenizer.json>) [--unix-sock <path> | --bench 512 | --prompt <text> --max-tokens 128] [--ctx 4096]\n");
         return 1;
     }
 
@@ -608,7 +671,7 @@ int main(int argc, char** argv) {
 
     double t0 = now_ms();
     LFM2MoEEngine engine;
-    if (!engine.init(modelDir + "/model.safetensors", ctxCap)) return 1;
+    if (!engine.init(weightsPath, ctxCap)) return 1;
     double bootMs = now_ms() - t0;
     fprintf(stderr, "[runbare-lfm2-moe-cuda] Booted %.2f GiB safetensors on %s in %.1f ms (ctx=%u)\n",
             (double)engine.store.dataBytes / (1024.0 * 1024.0 * 1024.0), devName, bootMs, ctxCap);
@@ -644,12 +707,12 @@ int main(int argc, char** argv) {
     }
 
     if (!unixSock.empty()) {
-        Qwen4Tokenizer tok(modelDir + "/tokenizer.json");
+        Qwen4Tokenizer tok(tokenizerPath);
         return lfm2_ipc::run_unix_ipc(engine, tok, unixSock);
     }
 
     if (!prompt.empty()) {
-        Qwen4Tokenizer tok(modelDir + "/tokenizer.json");
+        Qwen4Tokenizer tok(tokenizerPath);
         std::string chat = "<|startoftext|><|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
         std::vector<int> encIds = tok.encode(chat);
         std::vector<int32_t> promptIds(encIds.begin(), encIds.end());

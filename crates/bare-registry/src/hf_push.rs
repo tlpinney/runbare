@@ -217,24 +217,56 @@ pub async fn push_hf(
                         let mut buf = vec![0u8; part_len];
                         file.read_exact(&mut buf).await?;
 
-                        let part_resp = http
-                            .put(&part_url)
-                            .header("Content-Length", part_len)
-                            .body(buf)
-                            .send()
-                            .await?;
-                        if !part_resp.status().is_success() {
-                            let st = part_resp.status();
-                            let body = part_resp.text().await.unwrap_or_default();
-                            bail!("LFS multipart PUT part {part_num} failed (HTTP {st}): {body}");
+                        let mut etag_opt: Option<String> = None;
+                        let mut last_err = String::new();
+                        for attempt in 1u32..=5 {
+                            match http
+                                .put(&part_url)
+                                .header("Content-Length", part_len)
+                                .body(buf.clone())
+                                .send()
+                                .await
+                            {
+                                Ok(part_resp) if part_resp.status().is_success() => {
+                                    let etag = part_resp
+                                        .headers()
+                                        .get("etag")
+                                        .and_then(|v| v.to_str().ok())
+                                        .context("missing ETag header on multipart upload response")?
+                                        .trim_matches('"')
+                                        .to_string();
+                                    etag_opt = Some(etag);
+                                    break;
+                                }
+                                Ok(part_resp) => {
+                                    let st = part_resp.status();
+                                    let body = part_resp.text().await.unwrap_or_default();
+                                    last_err = format!("HTTP {st}: {body}");
+                                    if !st.is_server_error() && st.as_u16() != 429 && st.as_u16() != 408 {
+                                        bail!("LFS multipart PUT part {part_num} failed ({last_err})");
+                                    }
+                                }
+                                Err(e) => {
+                                    last_err = format!("{e}");
+                                }
+                            }
+                            if attempt < 5 {
+                                let delay_ms = 500u64 * (1u64 << (attempt - 1));
+                                tracing::warn!(
+                                    part_num,
+                                    attempt,
+                                    delay_ms,
+                                    err = %last_err,
+                                    "retrying LFS multipart PUT part"
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            }
                         }
-                        let etag = part_resp
-                            .headers()
-                            .get("etag")
-                            .and_then(|v| v.to_str().ok())
-                            .context("missing ETag header on multipart upload response")?
-                            .trim_matches('"')
-                            .to_string();
+                        let etag = etag_opt.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "LFS multipart PUT part {part_num} failed after 5 attempts: {last_err}"
+                            )
+                        })?;
                         completed_parts.push(json!({
                             "partNumber": part_num,
                             "etag": etag,

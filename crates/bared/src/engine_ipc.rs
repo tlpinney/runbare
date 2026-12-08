@@ -111,7 +111,12 @@ pub fn format_chatml_prompt(payload: &Value) -> (String, bool) {
 
     let mut injected_tools = false;
     for msg in &messages {
-        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let raw_role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let role = if raw_role == "developer" {
+            "system"
+        } else {
+            raw_role
+        };
         let content = extract_text_content(msg.get("content"));
 
         if role == "tool" {
@@ -409,9 +414,15 @@ pub async fn handle_chat_completions(
                         }
                         if let Some(piece) = evt.t.as_deref() {
                             if first_token_at.is_none() {
-                                first_token_at = Some(Instant::now());
+                                let now = Instant::now();
+                                first_token_at = Some(now);
+                                metrics.on_first_token(
+                                    &vm_id,
+                                    now.duration_since(started).as_secs_f64() * 1000.0,
+                                );
                             }
                             streamed_tokens += 1;
+                            metrics.on_tokens(&vm_id, 1);
                             let (r_delta, c_delta) = splitter.push(piece);
                             if !r_delta.is_empty() || !c_delta.is_empty() {
                                 let mut delta = serde_json::Map::new();
@@ -557,9 +568,15 @@ pub async fn handle_chat_completions(
                 }
                 if let Some(piece) = evt.t.as_deref() {
                     if first_token_at.is_none() {
-                        first_token_at = Some(Instant::now());
+                        let now = Instant::now();
+                        first_token_at = Some(now);
+                        metrics.on_first_token(
+                            &vm_id,
+                            now.duration_since(started).as_secs_f64() * 1000.0,
+                        );
                     }
                     streamed_tokens += 1;
+                    metrics.on_tokens(&vm_id, 1);
                     let (r, c) = splitter.push(piece);
                     reasoning_full.push_str(&r);
                     content_full.push_str(&c);

@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tlpinney/runbare"
@@ -44,6 +44,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
-bare-spec = { version = "0.1.7", path = "crates/bare-spec" }
-bare-store = { version = "0.1.7", path = "crates/bare-store" }
-bare-registry = { version = "0.1.7", path = "crates/bare-registry" }
+bare-spec = { version = "0.1.8", path = "crates/bare-spec" }
+bare-store = { version = "0.1.8", path = "crates/bare-store" }
+bare-registry = { version = "0.1.8", path = "crates/bare-registry" }

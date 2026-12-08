@@ -57,10 +57,10 @@ void rb_lfm2_swiglu(
     const uint16_t* gOut, const uint16_t* uOut, uint16_t* actOut,
     uint32_t B, uint32_t FFN);
 
-// ShortConv (L_c = 3, convStateLen = 2, B*C gating)
+// ShortConv (L_c = 3, convStateLen = 2, B*C gating, optional O(1) rollback buffer)
 void rb_lfm2_short_conv3(
     const uint16_t* P, uint16_t* state, const uint16_t* convW, uint16_t* out,
-    uint32_t D, uint32_t B);
+    uint32_t D, uint32_t B, uint32_t commitState, uint16_t* rollState);
 
 // Full Attention (Hq=32, Hkv=8, dh=64, full split-half RoPE, Q/K RMSNorm, no gate)
 void rb_lfm2_attn_prep_d64(
@@ -89,6 +89,15 @@ void rb_lfm2_moe_q4_gate_up_swiglu(
 void rb_lfm2_moe_q4_down_reduce(
     const uint32_t* Wd_q, const uint32_t* Wd_sb,
     const uint16_t* moeAct, const int32_t* topkIds, const float* topkW,
+    uint16_t* subOut, uint32_t B, uint32_t D, uint32_t moeInter);
+
+// Expert-grouped Tensor Core MoE prefill (B > 8): reads each active expert ONCE!
+void rb_lfm2_moe_q4_prefill(
+    rb_lfm2_ctx_t ctx,
+    const uint32_t* Wg_q, const uint32_t* Wg_sb,
+    const uint32_t* Wu_q, const uint32_t* Wu_sb,
+    const uint32_t* Wd_q, const uint32_t* Wd_sb,
+    const uint16_t* H, const int32_t* topkIds, const float* topkW,
     uint16_t* subOut, uint32_t B, uint32_t D, uint32_t moeInter);
 
 // Tied 6-bit LM Head + GPU Argmax -> outIds[B]

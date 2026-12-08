@@ -148,7 +148,11 @@ impl ShimSupervisor {
         let shim_is_unix = shim_path
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n.contains("runbare-qwen4"));
+            .is_some_and(|n| {
+                n.contains("runbare-qwen4")
+                    || n.contains("runbare-lfm2")
+                    || n.contains("runbare-lfm3")
+            });
         let endpoint = if shim_is_unix {
             format!("unix://{}", spec.unix_socket.as_ref().unwrap().display())
         } else {
@@ -273,6 +277,8 @@ impl ShimSupervisor {
         let arch_shim = match model_arch {
             "inkling2_loop" => Some("bare-shim-inkling2"),
             "qwen4_moe" => Some("bare-shim-qwen4"),
+            "lfm2_moe" => Some("runbare-lfm2-moe-cuda"),
+            "lfm3" => Some("runbare-lfm3"),
             _ => None,
         };
         if let Some(arch_shim) = arch_shim {
@@ -395,6 +401,17 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         }
         cmd.arg("--draft-k")
             .arg(if spec.config.use_spec { "2" } else { "0" });
+    } else if fname.contains("runbare-lfm2") {
+        if let Some(sock) = &spec.unix_socket {
+            cmd.arg("--unix-sock").arg(sock);
+        }
+        cmd.arg("--weights")
+            .arg(&spec.weights_path)
+            .arg("--ctx")
+            .arg(spec.config.ctx_len.to_string());
+        if let Some(tok) = &spec.tokenizer_path {
+            cmd.arg("--tokenizer").arg(tok);
+        }
     } else if fname.contains("qwen3-turbo-vm") || fname == "bare-shim-hvf" {
         cmd.arg("--serve")
             .arg(spec.listen_port.to_string())

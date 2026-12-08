@@ -161,7 +161,11 @@ int run_unix_ipc(EngineT& engine, TokenizerT& tok, const std::string& sockPath) 
         }
         int maxTokens = extract_json_int(line, "max_tokens", 1024);
         if (maxTokens < 1) maxTokens = 1;
-        if (maxTokens > 4096) maxTokens = 4096;
+        if (maxTokens > (int)engine.ctxCap) maxTokens = (int)engine.ctxCap;
+
+        if (prompt.rfind("<|startoftext|>", 0) != 0) {
+            prompt = "<|startoftext|>" + prompt;
+        }
 
         auto nowMs = []() {
             using namespace std::chrono;
@@ -181,16 +185,43 @@ int run_unix_ipc(EngineT& engine, TokenizerT& tok, const std::string& sockPath) 
         int gen = 0;
         bool alive = true;
         bool hitEos = false;
-        while (alive && gen < maxTokens) {
-            if (cur == EngineT::eosId) { hitEos = true; break; }
-            std::string piece = tok.decodeTokenBytes(cur, true);
+        auto emit_one = [&](int32_t tid) -> bool {
+            if (tid == EngineT::eosId) { hitEos = true; return false; }
+            std::string piece = tok.decodeTokenBytes(tid, true);
             if (!piece.empty()) {
-                std::string msg = "{\"t\":\"" + json_escape(piece) + "\",\"id\":" + std::to_string(cur) + "}\n";
-                if (!write_all(cfd, msg.data(), msg.size())) { alive = false; break; }
+                std::string msg = "{\"t\":\"" + json_escape(piece) + "\",\"id\":" + std::to_string(tid) + "}\n";
+                if (!write_all(cfd, msg.data(), msg.size())) { alive = false; return false; }
             }
             gen++;
-            if (gen >= maxTokens) break;
-            cur = engine.forward_chunk({cur}, true);
+            return gen < maxTokens;
+        };
+
+        while (alive && !hitEos && gen < maxTokens) {
+            if (!emit_one(cur)) break;
+            auto draft = engine.draft_ngram(cur, std::min(3, maxTokens - gen));
+            if (draft.empty() || engine.pos + 1 + draft.size() >= engine.ctxCap) {
+                cur = engine.forward_chunk({cur}, true);
+            } else {
+                std::vector<int32_t> seq;
+                seq.reserve(1 + draft.size());
+                seq.push_back(cur);
+                seq.insert(seq.end(), draft.begin(), draft.end());
+                auto pred = engine.forward_chunk_ex(seq, false, true, false);
+                std::vector<int32_t> accepted = {cur};
+                int32_t nextTok = pred[0];
+                for (size_t j = 0; j < draft.size(); ++j) {
+                    if (pred[j] == draft[j]) {
+                        accepted.push_back(draft[j]);
+                        if (!emit_one(draft[j])) { nextTok = EngineT::eosId; break; }
+                        nextTok = pred[j + 1];
+                    } else {
+                        nextTok = pred[j];
+                        break;
+                    }
+                }
+                engine.commit_conv_roll(accepted);
+                cur = nextTok;
+            }
         }
         double decMs = nowMs() - tDec0;
         double decTps = (gen > 1) ? (double)(gen - 1) / std::max(decMs * 1e-3, 1e-6) : 0.0;
