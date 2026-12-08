@@ -65,6 +65,8 @@ pub struct ImportRequest {
     #[serde(default)]
     pub speculator_path: Option<PathBuf>,
     #[serde(default)]
+    pub ple_path: Option<PathBuf>,
+    #[serde(default)]
     pub tokenizer_path: Option<PathBuf>,
     #[serde(default)]
     pub config: crate::VmConfig,

@@ -2,3 +2,8 @@
 Cargo.lock
 .DS_Store
 *.swp
+*.metallib
+*.so
+engines/qwen4/metal/runbare-qwen4-metal
+engines/qwen4/cuda/runbare-qwen4-cuda
+engines/lfm3/metal/runbare-lfm3-metal

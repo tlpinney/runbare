@@ -85,6 +85,10 @@ impl ShimSupervisor {
             Some(d) => Some(self.store.blob_path(&d.digest)?),
             None => None,
         };
+        let ple_path = match manifest.layer_by_role(roles::PLE) {
+            Some(d) => Some(self.store.blob_path(&d.digest)?),
+            None => None,
+        };
         let tokenizer_path = match manifest.layer_by_role(roles::TOKENIZER) {
             Some(d) => Some(self.store.blob_path(&d.digest)?),
             None => None,
@@ -110,6 +114,7 @@ impl ShimSupervisor {
             kernel_path: kernel_path.clone(),
             weights_path: weights_path.clone(),
             speculator_path: speculator_path.clone(),
+            ple_path,
             tokenizer_path,
             listen_host: "127.0.0.1".into(),
             listen_port: port,
@@ -140,6 +145,16 @@ impl ShimSupervisor {
             .with_context(|| format!("failed to spawn shim {}", shim_path.display()))?;
         let pid = child.id();
 
+        let shim_is_unix = shim_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.contains("runbare-qwen4"));
+        let endpoint = if shim_is_unix {
+            format!("unix://{}", spec.unix_socket.as_ref().unwrap().display())
+        } else {
+            format!("http://127.0.0.1:{port}")
+        };
+
         let instance = VmInstance {
             id: id.clone(),
             name: req.name.clone(),
@@ -147,7 +162,7 @@ impl ShimSupervisor {
             platform: config.platform,
             status: VmStatus::Running,
             pid,
-            endpoint: format!("http://127.0.0.1:{port}"),
+            endpoint,
             shim_path,
             bundle_dir,
             log_path,
@@ -253,9 +268,14 @@ impl ShimSupervisor {
             }
             return Ok(p.clone());
         }
-        // Architecture-specific shim lookup (e.g. `inkling2_loop` -> `bare-shim-inkling2`)
-        if model_arch == "inkling2_loop" {
-            let arch_shim = "bare-shim-inkling2";
+        // Architecture-specific shim lookup (e.g. `inkling2_loop` -> `bare-shim-inkling2`,
+        // `qwen4_moe` -> `bare-shim-qwen4`)
+        let arch_shim = match model_arch {
+            "inkling2_loop" => Some("bare-shim-inkling2"),
+            "qwen4_moe" => Some("bare-shim-qwen4"),
+            _ => None,
+        };
+        if let Some(arch_shim) = arch_shim {
             if let Ok(exe) = std::env::current_exe()
                 && let Some(dir) = exe.parent()
             {
@@ -340,6 +360,41 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         // Default to draft-n=0 on inkling2: sparse top-8/128 MoE decode is faster without
         // speculative verify overhead (~30 tok/s vs ~21 tok/s on M4) and enables exact KV prefix caching.
         cmd.arg("--draft-n").arg("0");
+    } else if fname.contains("qwen4") {
+        if fname.contains("runbare-qwen4") {
+            if let Some(sock) = &spec.unix_socket {
+                cmd.arg("--unix-sock").arg(sock);
+            }
+        } else {
+            cmd.arg("--serve")
+                .arg(spec.listen_port.to_string())
+                .arg("--host")
+                .arg(&spec.listen_host)
+                .arg("--model-id")
+                .arg(
+                    spec.config
+                        .model_alias
+                        .as_deref()
+                        .unwrap_or(&spec.image_ref),
+                );
+        }
+        cmd.arg("--cache")
+            .arg(&spec.weights_path)
+            .arg("--ctx")
+            .arg(spec.config.ctx_len.to_string());
+        if let Some(tok) = &spec.tokenizer_path {
+            cmd.arg("--tokenizer").arg(tok);
+        }
+        if let Some(ple) = &spec.ple_path {
+            cmd.arg("--ple").arg(ple);
+        }
+        if spec.config.kv_q8 {
+            cmd.arg("--kv-q8");
+        } else {
+            cmd.arg("--kv-q4");
+        }
+        cmd.arg("--draft-k")
+            .arg(if spec.config.use_spec { "2" } else { "0" });
     } else if fname.contains("qwen3-turbo-vm") || fname == "bare-shim-hvf" {
         cmd.arg("--serve")
             .arg(spec.listen_port.to_string())

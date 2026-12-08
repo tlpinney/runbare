@@ -78,8 +78,22 @@ pub(crate) async fn resolve_model_for_proxy(
         if images.iter().any(|i| i.reference == trimmed) {
             return trimmed.to_string();
         }
-        // 2. Unique case-insensitive substring match
+        // 1b. Exact image name match before `:tag` (e.g. `qwen4-35b-a3b` -> `local/qwen4-35b-a3b:...`)
         let lower = trimmed.to_ascii_lowercase();
+        let exact_name_matches: Vec<&str> = images
+            .iter()
+            .filter(|i| {
+                let r = i.reference.to_ascii_lowercase();
+                let base = r.split(':').next().unwrap_or(&r);
+                let name = base.rsplit('/').next().unwrap_or(base);
+                name == lower || base == lower
+            })
+            .map(|i| i.reference.as_str())
+            .collect();
+        if exact_name_matches.len() == 1 {
+            return exact_name_matches[0].to_string();
+        }
+        // 2. Unique case-insensitive substring match
         let matches: Vec<&str> = images
             .iter()
             .filter(|i| i.reference.to_ascii_lowercase().contains(&lower))
@@ -259,6 +273,19 @@ async fn chat_completions(
     let cold_boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
 
     state.metrics.on_request_start(&vm.id);
+
+    if let Some(sock) = vm.endpoint.strip_prefix("unix://") {
+        return crate::engine_ipc::handle_chat_completions(
+            std::path::Path::new(sock),
+            vm.id,
+            resolved_model,
+            payload,
+            state.metrics.clone(),
+            cold_boot_ms,
+            started,
+        )
+        .await;
+    }
 
     let mut upstream_payload = payload;
     upstream_payload["model"] = json!(resolved_model);
@@ -592,11 +619,22 @@ where
 }
 
 async fn wait_for_tcp(endpoint: &str, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    if let Some(sock_path) = endpoint.strip_prefix("unix://") {
+        loop {
+            if tokio::net::UnixStream::connect(sock_path).await.is_ok() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("timed out waiting for unix://{sock_path}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
     let addr = endpoint
         .strip_prefix("http://")
         .unwrap_or(endpoint)
         .to_string();
-    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if tokio::net::TcpStream::connect(&addr).await.is_ok() {
             return Ok(());
