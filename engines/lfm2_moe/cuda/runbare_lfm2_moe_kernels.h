@@ -18,10 +18,12 @@ int   rb_lfm2_init(rb_lfm2_ctx_t* out_ctx, size_t max_deq_elems);
 void  rb_lfm2_destroy(rb_lfm2_ctx_t ctx);
 int   rb_lfm2_device_name(char* buf, size_t buf_len);
 void* rb_lfm2_alloc(size_t bytes);
+void* rb_lfm2_alloc_managed(size_t bytes);
 void  rb_lfm2_free(void* ptr);
 int   rb_lfm2_memset_zero(void* dst, size_t bytes);
 int   rb_lfm2_memcpy_h2d(void* dst, const void* src, size_t bytes);
 int   rb_lfm2_memcpy_d2h(void* dst, const void* src, size_t bytes);
+int   rb_lfm2_memcpy_d2d(void* dst, const void* src, size_t bytes);
 int   rb_lfm2_sync(void);
 
 // 6-bit affine embedding lookup -> bf16[B, D]
