@@ -354,6 +354,22 @@ impl Store {
             });
         }
 
+        if let Some(ple_path) = &req.ple_path {
+            let (digest, size) = self.put_file(ple_path)?;
+            let mut ann = BTreeMap::new();
+            ann.insert(annotations::ROLE.into(), roles::PLE.into());
+            if let Some(name) = ple_path.file_name().and_then(|s| s.to_str()) {
+                ann.insert(annotations::FILENAME.into(), name.into());
+            }
+            layers.push(Descriptor {
+                media_type: media_types::RUNBARE_PLE_SAFETENSORS.into(),
+                digest,
+                size,
+                platform: None,
+                annotations: ann,
+            });
+        }
+
         if let Some(tok_path) = &req.tokenizer_path {
             let (digest, size) = self.put_file(tok_path)?;
             let mut ann = BTreeMap::new();
@@ -448,6 +464,7 @@ mod tests {
                 kernel_path: Some(kernel),
                 weights_path: weights,
                 speculator_path: None,
+                ple_path: None,
                 tokenizer_path: None,
                 config: VmConfig::default(),
             })
@@ -463,5 +480,47 @@ mod tests {
         let (_, manifest, cfg) = store.load_manifest_and_config("local/qwen3-test:q4m3").unwrap();
         assert_eq!(manifest.layers.len(), 2);
         assert_eq!(cfg.model_arch, "qwen3");
+    }
+
+    #[test]
+    fn cas_import_qwen4_ple_sidecar_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let weights = dir.path().join("qwen4.v1.cache");
+        let ple = dir.path().join("ngram_embedding.safetensors");
+        let tok = dir.path().join("tokenizer.json");
+        File::create(&weights).unwrap().write_all(b"QW4M3V1WEIGHTS").unwrap();
+        File::create(&ple).unwrap().write_all(b"PLESIDECARDATA").unwrap();
+        File::create(&tok).unwrap().write_all(b"{}").unwrap();
+
+        let rec = store
+            .import_local(&ImportRequest {
+                reference: "local/qwen4-35b-a3b:darwin-arm64-hvf-metal".into(),
+                kernel_path: None,
+                weights_path: weights,
+                speculator_path: None,
+                ple_path: Some(ple),
+                tokenizer_path: Some(tok),
+                config: VmConfig {
+                    model_arch: "qwen4_moe".into(),
+                    quant: "exl3-2.65bpw".into(),
+                    ..VmConfig::default()
+                },
+            })
+            .unwrap();
+
+        assert_eq!(rec.model_arch, "qwen4_moe");
+        assert!(!rec.has_kernel);
+
+        let (_, manifest, cfg) = store
+            .load_manifest_and_config("local/qwen4-35b-a3b:darwin-arm64-hvf-metal")
+            .unwrap();
+        assert_eq!(manifest.layers.len(), 3);
+        assert_eq!(cfg.model_arch, "qwen4_moe");
+        let ple_layer = manifest.layer_by_role(roles::PLE).expect("ple layer missing");
+        assert_eq!(ple_layer.media_type, media_types::RUNBARE_PLE_SAFETENSORS);
+        assert_eq!(ple_layer.filename(), Some("ngram_embedding.safetensors"));
+        assert!(store.blob_path(&ple_layer.digest).unwrap().exists());
     }
 }

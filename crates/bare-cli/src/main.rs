@@ -82,6 +82,9 @@ enum Commands {
         /// Path to optional EAGLE-3 draft speculator cache
         #[arg(long)]
         speculator: Option<PathBuf>,
+        /// Path to optional NVMe-streamed PLE sidecar (e.g. ngram_embedding.safetensors)
+        #[arg(long)]
+        ple: Option<PathBuf>,
         /// Path to optional standalone tokenizer binary
         #[arg(long)]
         tokenizer: Option<PathBuf>,
@@ -309,6 +312,7 @@ async fn main() -> Result<()> {
             weights,
             kernel,
             speculator,
+            ple,
             tokenizer,
             arch,
             quant,
@@ -335,6 +339,7 @@ async fn main() -> Result<()> {
                 kernel_path: kernel.map(canonicalize_or_keep),
                 weights_path: canonicalize_or_keep(weights),
                 speculator_path: speculator.map(canonicalize_or_keep),
+                ple_path: ple.map(canonicalize_or_keep),
                 tokenizer_path: tokenizer.map(canonicalize_or_keep),
                 config,
             };

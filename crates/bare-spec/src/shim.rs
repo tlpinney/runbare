@@ -16,6 +16,9 @@ pub struct ShimBundleSpec {
     /// Optional path to EAGLE-3 draft speculator cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculator_path: Option<PathBuf>,
+    /// Optional path to NVMe-streamed PLE sidecar table (e.g. Qwen4 `ngram_embedding.safetensors`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_path: Option<PathBuf>,
     /// Optional path to standalone tokenizer file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer_path: Option<PathBuf>,

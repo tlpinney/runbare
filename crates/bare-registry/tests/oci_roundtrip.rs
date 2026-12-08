@@ -142,6 +142,7 @@ async fn multi_arch_oci_push_and_pull_roundtrip() {
             kernel_path: Some(arm_kernel),
             weights_path: arm_weights,
             speculator_path: None,
+            ple_path: None,
             tokenizer_path: None,
             config: VmConfig {
                 platform: Platform::parse("darwin/arm64/hvf-metal").unwrap(),
@@ -157,6 +158,7 @@ async fn multi_arch_oci_push_and_pull_roundtrip() {
             kernel_path: Some(x86_kernel),
             weights_path: x86_weights,
             speculator_path: None,
+            ple_path: None,
             tokenizer_path: None,
             config: VmConfig {
                 platform: Platform::parse("linux/amd64/kvm").unwrap(),

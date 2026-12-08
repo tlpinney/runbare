@@ -12,6 +12,7 @@ pub mod media_types {
     pub const RUNBARE_WEIGHTS_Q8M3: &str = "application/vnd.runbare.weights.q8m3.v1+raw";
     pub const RUNBARE_WEIGHTS_RAW: &str = "application/vnd.runbare.weights.raw.v1";
     pub const RUNBARE_EAGLE3_Q4M3: &str = "application/vnd.runbare.eagle3.q4m3.v1+raw";
+    pub const RUNBARE_PLE_SAFETENSORS: &str = "application/vnd.runbare.ple.safetensors.v1+raw";
     pub const RUNBARE_TOKENIZER: &str = "application/vnd.runbare.tokenizer.v1+raw";
 }
 
@@ -27,6 +28,7 @@ pub mod roles {
     pub const KERNEL: &str = "kernel";
     pub const WEIGHTS: &str = "weights";
     pub const SPECULATOR: &str = "speculator";
+    pub const PLE: &str = "ple";
     pub const TOKENIZER: &str = "tokenizer";
 }
 
