@@ -1,6 +1,6 @@
 # runbare Qwen4-35B-A3B Engine (Open Host + Precompiled Kernels)
 
-This directory contains the open-source host runtime, weight/tokenizer loader, NVMe Layer-1 PLE streamer, and OpenAI-compatible HTTP/SSE server for Qwen4-35B-A3B (`EXL3`) on both Apple Silicon (Metal) and NVIDIA CUDA.
+This directory contains the open-source host runtime, weight/tokenizer loader, NVMe Layer-1 PLE streamer, and `bare-engine-v1` Unix-socket IPC connector for Qwen4-35B-A3B (`EXL3`) on both Apple Silicon (Metal) and NVIDIA CUDA. OpenAI-compatible HTTP/SSE serving (`/v1/chat/completions`, ChatML templating, `<think>` reasoning splitting, metrics) is handled centrally by `bared`.
 
 The low-level GPU compute kernels are decoupled behind a minimal binary boundary:
 
@@ -13,12 +13,12 @@ The low-level GPU compute kernels are decoupled behind a minimal binary boundary
 ```bash
 cd engines/qwen4/metal
 make
-./runbare-qwen4-metal --metallib /path/to/qwen4_metal.metallib --cache /path/to/model.cache --serve 8080
+./runbare-qwen4-metal --metallib /path/to/qwen4_metal.metallib --cache /path/to/model.cache --tokenizer /path/to/tokenizer.json --unix-sock /tmp/qwen4.sock
 ```
 
 ### Linux (CUDA)
 ```bash
 cd engines/qwen4/cuda
 make KERNEL_LIBDIR=/path/to/dir/with/librunbare_qwen4_cuda.so
-./runbare-qwen4-cuda --cache /path/to/model.cache --serve 8080
+./runbare-qwen4-cuda --cache /path/to/model.cache --tokenizer /path/to/tokenizer.json --unix-sock /tmp/qwen4.sock
 ```
