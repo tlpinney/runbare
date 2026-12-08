@@ -173,9 +173,9 @@ int run_unix_ipc(EngineT& engine, TokenizerT& tok, const std::string& sockPath) 
         std::vector<int32_t> promptIds(encIds.begin(), encIds.end());
         double tokMs = nowMs() - tTok0;
 
-        engine.reset();
         double pfMs = 0.0;
-        int32_t cur = engine.prefill(promptIds, pfMs);
+        size_t cachedTokens = 0;
+        int32_t cur = engine.prefill_cached(promptIds, pfMs, cachedTokens);
 
         double tDec0 = nowMs();
         int gen = 0;
@@ -199,9 +199,9 @@ int run_unix_ipc(EngineT& engine, TokenizerT& tok, const std::string& sockPath) 
         char doneBuf[512];
         int n = snprintf(doneBuf, sizeof(doneBuf),
             "{\"done\":true,\"finish_reason\":\"%s\",\"prompt_tokens\":%zu,\"completion_tokens\":%d,"
-            "\"cached_tokens\":0,\"tokenize_ms\":%.3f,\"prefill_ms\":%.3f,\"prefill_tok_s\":%.2f,"
+            "\"cached_tokens\":%zu,\"tokenize_ms\":%.3f,\"prefill_ms\":%.3f,\"prefill_tok_s\":%.2f,"
             "\"ttft_ms\":%.3f,\"decode_ms\":%.3f,\"decode_tok_s\":%.2f}\n",
-            hitEos ? "stop" : "length", promptIds.size(), gen, tokMs, pfMs, pfTps, tokMs + pfMs, decMs, decTps);
+            hitEos ? "stop" : "length", promptIds.size(), gen, cachedTokens, tokMs, pfMs, pfTps, tokMs + pfMs, decMs, decTps);
         if (alive && n > 0) write_all(cfd, doneBuf, (size_t)n);
         close(cfd);
     }

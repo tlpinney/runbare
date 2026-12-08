@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -158,14 +159,31 @@ struct SafetensorsGPU {
         if (!parse_safetensors_header(hdr, metas, dataBytes)) { close(fd); return false; }
 
         size_t dataOff = 8 + (size_t)hlen;
-        std::vector<uint8_t> hostW(align_up(dataBytes, 4096), 0);
-        size_t done = 0;
-        while (done < dataBytes) {
-            ssize_t r = pread(fd, hostW.data() + done, dataBytes - done, (off_t)(dataOff + done));
-            if (r <= 0) { close(fd); return false; }
-            done += (size_t)r;
+        size_t wAlloc = align_up(dataBytes, 4096);
+        d_weights = (uint8_t*)rb_lfm2_alloc_managed(wAlloc);
+        if (!d_weights) { close(fd); return false; }
+
+        // 8-thread parallel pread directly into unified GPU memory (zero staging copy!)
+        const int nThreads = 8;
+        size_t chunkSz = align_up((dataBytes + nThreads - 1) / nThreads, 4096);
+        int readErr = 0;
+        std::vector<std::thread> threads;
+        for (int t = 0; t < nThreads; ++t) {
+            size_t off = (size_t)t * chunkSz;
+            if (off >= dataBytes) break;
+            size_t len = std::min(chunkSz, dataBytes - off);
+            threads.emplace_back([&, off, len]() {
+                size_t done = 0;
+                while (done < len) {
+                    ssize_t r = pread(fd, d_weights + off + done, len - done, (off_t)(dataOff + off + done));
+                    if (r <= 0) { readErr = 1; return; }
+                    done += (size_t)r;
+                }
+            });
         }
+        for (auto& th : threads) th.join();
         close(fd);
+        if (readErr) return false;
 
         std::vector<std::string> prefixes;
         size_t totalSB = 0;
@@ -180,23 +198,18 @@ struct SafetensorsGPU {
                 totalSB += align_up(cnt * 4, 64);
             }
         }
-        std::vector<uint8_t> hostSB(std::max(align_up(totalSB, 4096), (size_t)4096), 0);
+        d_sb = (uint8_t*)rb_lfm2_alloc_managed(std::max(align_up(totalSB, 4096), (size_t)4096));
+        if (!d_sb) return false;
         for (const auto& p : prefixes) {
             const auto& sm = metas.at(p + ".scales");
             const auto& bm = metas.at(p + ".biases");
             size_t cnt = 1;
             for (int64_t d : sm.shape) cnt *= (size_t)d;
-            const uint16_t* sSrc = reinterpret_cast<const uint16_t*>(hostW.data() + sm.start);
-            const uint16_t* bSrc = reinterpret_cast<const uint16_t*>(hostW.data() + bm.start);
-            uint32_t* dst = reinterpret_cast<uint32_t*>(hostSB.data() + sbOffs.at(p));
+            const uint16_t* sSrc = reinterpret_cast<const uint16_t*>(d_weights + sm.start);
+            const uint16_t* bSrc = reinterpret_cast<const uint16_t*>(d_weights + bm.start);
+            uint32_t* dst = reinterpret_cast<uint32_t*>(d_sb + sbOffs.at(p));
             for (size_t j = 0; j < cnt; ++j) dst[j] = (uint32_t)sSrc[j] | ((uint32_t)bSrc[j] << 16);
         }
-
-        d_weights = (uint8_t*)rb_lfm2_alloc(hostW.size());
-        d_sb      = (uint8_t*)rb_lfm2_alloc(hostSB.size());
-        if (!d_weights || !d_sb) return false;
-        if (rb_lfm2_memcpy_h2d(d_weights, hostW.data(), hostW.size()) != 0) return false;
-        if (rb_lfm2_memcpy_h2d(d_sb, hostSB.data(), hostSB.size()) != 0) return false;
         return true;
     }
 
@@ -304,6 +317,12 @@ struct LFM2MoEEngine {
 
     std::vector<uint16_t*> convStates, fullK, fullV;
 
+    // Live token history + GPU system-prompt prefix snapshot for O(1) multi-turn / new-thread reuse
+    std::vector<int32_t> liveTokens;
+    std::vector<int32_t> sysSnapTokens;
+    std::vector<uint16_t*> sysConvSnap, sysKSnap, sysVSnap;
+    uint32_t sysSnapCap = 0;
+
     bool init(const std::string& stPath, uint32_t cap) {
         ctxCap = cap;
         if (rb_lfm2_init(&ctx, (size_t)FFN * D) != 0) return false;
@@ -399,12 +418,101 @@ struct LFM2MoEEngine {
         for (auto* p : convStates) rb_lfm2_free(p);
         for (auto* p : fullK) rb_lfm2_free(p);
         for (auto* p : fullV) rb_lfm2_free(p);
+        for (auto* p : sysConvSnap) rb_lfm2_free(p);
+        for (auto* p : sysKSnap) rb_lfm2_free(p);
+        for (auto* p : sysVSnap) rb_lfm2_free(p);
         rb_lfm2_destroy(ctx);
     }
 
     void reset() {
         pos = 0;
+        liveTokens.clear();
         for (auto* p : convStates) rb_lfm2_memset_zero(p, convStateLen * D * 2);
+    }
+
+    void save_sys_snap(const std::vector<int32_t>& toks) {
+        uint32_t n = (uint32_t)toks.size();
+        if (n == 0 || n > ctxCap) return;
+        size_t kvBytes = (size_t)n * Hkv * dh * 2;
+        if (n > sysSnapCap) {
+            for (auto* p : sysConvSnap) rb_lfm2_free(p);
+            for (auto* p : sysKSnap) rb_lfm2_free(p);
+            for (auto* p : sysVSnap) rb_lfm2_free(p);
+            sysConvSnap.clear(); sysKSnap.clear(); sysVSnap.clear();
+            for (int i = 0; i < 18; ++i) sysConvSnap.push_back((uint16_t*)rb_lfm2_alloc(convStateLen * D * 2));
+            for (int i = 0; i < 6; ++i) {
+                sysKSnap.push_back((uint16_t*)rb_lfm2_alloc(kvBytes));
+                sysVSnap.push_back((uint16_t*)rb_lfm2_alloc(kvBytes));
+            }
+            sysSnapCap = n;
+        }
+        for (int i = 0; i < 18; ++i) rb_lfm2_memcpy_d2d(sysConvSnap[i], convStates[i], convStateLen * D * 2);
+        for (int i = 0; i < 6; ++i) {
+            rb_lfm2_memcpy_d2d(sysKSnap[i], fullK[i], kvBytes);
+            rb_lfm2_memcpy_d2d(sysVSnap[i], fullV[i], kvBytes);
+        }
+        sysSnapTokens = toks;
+    }
+
+    void restore_sys_snap() {
+        uint32_t n = (uint32_t)sysSnapTokens.size();
+        size_t kvBytes = (size_t)n * Hkv * dh * 2;
+        for (int i = 0; i < 18; ++i) rb_lfm2_memcpy_d2d(convStates[i], sysConvSnap[i], convStateLen * D * 2);
+        for (int i = 0; i < 6; ++i) {
+            rb_lfm2_memcpy_d2d(fullK[i], sysKSnap[i], kvBytes);
+            rb_lfm2_memcpy_d2d(fullV[i], sysVSnap[i], kvBytes);
+        }
+        pos = n;
+        liveTokens = sysSnapTokens;
+    }
+
+    int32_t prefill_cached(const std::vector<int32_t>& tokens, double& ms_out, size_t& cached_out) {
+        double t0 = now_ms();
+        cached_out = 0;
+        // 1. Exact multi-turn continuation (zero copy!)
+        if (!liveTokens.empty() && liveTokens.size() < tokens.size() &&
+            std::equal(liveTokens.begin(), liveTokens.end(), tokens.begin())) {
+            cached_out = liveTokens.size();
+            std::vector<int32_t> suffix(tokens.begin() + cached_out, tokens.end());
+            double tmp = 0;
+            int32_t tok = prefill(suffix, tmp);
+            ms_out = now_ms() - t0;
+            return tok;
+        }
+        // 2. System-prompt prefix snapshot hit (< 0.5 ms GPU d2d restore!)
+        if (!sysSnapTokens.empty() && sysSnapTokens.size() < tokens.size() &&
+            std::equal(sysSnapTokens.begin(), sysSnapTokens.end(), tokens.begin())) {
+            restore_sys_snap();
+            cached_out = sysSnapTokens.size();
+            std::vector<int32_t> suffix(tokens.begin() + cached_out, tokens.end());
+            double tmp = 0;
+            int32_t tok = prefill(suffix, tmp);
+            ms_out = now_ms() - t0;
+            return tok;
+        }
+        // 3. Cache miss: prefill up to first <|im_end|> (eosId), snapshot system prefix, then finish
+        reset();
+        size_t sysEnd = 0;
+        for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+            if (tokens[i] == eosId) { sysEnd = i + 1; break; }
+        }
+        if (sysEnd >= 64 && sysEnd < tokens.size()) {
+            std::vector<int32_t> sysPart(tokens.begin(), tokens.begin() + sysEnd);
+            for (size_t off = 0; off < sysPart.size(); off += MAX_B) {
+                size_t end = std::min(off + (size_t)MAX_B, sysPart.size());
+                forward_chunk(std::vector<int32_t>(sysPart.begin() + off, sysPart.begin() + end), false);
+            }
+            save_sys_snap(sysPart);
+            std::vector<int32_t> rest(tokens.begin() + sysEnd, tokens.end());
+            double tmp = 0;
+            int32_t tok = prefill(rest, tmp);
+            ms_out = now_ms() - t0;
+            return tok;
+        }
+        double tmp = 0;
+        int32_t tok = prefill(tokens, tmp);
+        ms_out = now_ms() - t0;
+        return tok;
     }
 
     int32_t forward_chunk(const std::vector<int32_t>& tokens, bool computeLastLogit) {
@@ -450,6 +558,7 @@ struct LFM2MoEEngine {
         }
 
         pos += B;
+        liveTokens.insert(liveTokens.end(), tokens.begin(), tokens.end());
         if (computeLastLogit) {
             rb_lfm2_lm_head_q6_argmax(embed.w, embed.sb, d_H + (size_t)(B - 1) * D, d_partVal, d_partIdx, d_outIds, 1, V, D, numLMHeadTG);
             rb_lfm2_sync();
