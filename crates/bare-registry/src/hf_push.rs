@@ -206,72 +206,108 @@ pub async fn push_hf(
                         "uploading multipart LFS blob to Hugging Face"
                     );
 
+                    use std::sync::Arc;
+                    use std::sync::atomic::{AtomicUsize, Ordering};
                     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                    let mut file = tokio::fs::File::open(local_path).await?;
-                    let mut completed_parts = Vec::with_capacity(part_urls.len());
+
+                    let total_parts = part_urls.len();
+                    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+                    let done_count = Arc::new(AtomicUsize::new(0));
+                    let mut join_set = tokio::task::JoinSet::new();
 
                     for (part_num, part_url) in part_urls {
-                        let offset = (part_num - 1) * chunk_size;
-                        let part_len = (*size).saturating_sub(offset).min(chunk_size) as usize;
-                        file.seek(std::io::SeekFrom::Start(offset)).await?;
-                        let mut buf = vec![0u8; part_len];
-                        file.read_exact(&mut buf).await?;
+                        let permit = sem.clone().acquire_owned().await?;
+                        let http = http.clone();
+                        let path = local_path.clone();
+                        let done_count = done_count.clone();
+                        let size_total = *size;
+                        join_set.spawn(async move {
+                            let _permit = permit;
+                            let offset = (part_num - 1) * chunk_size;
+                            let part_len = size_total.saturating_sub(offset).min(chunk_size) as usize;
+                            let mut file = tokio::fs::File::open(&path).await?;
+                            file.seek(std::io::SeekFrom::Start(offset)).await?;
+                            let mut buf = vec![0u8; part_len];
+                            file.read_exact(&mut buf).await?;
 
-                        let mut etag_opt: Option<String> = None;
-                        let mut last_err = String::new();
-                        for attempt in 1u32..=5 {
-                            match http
-                                .put(&part_url)
-                                .header("Content-Length", part_len)
-                                .body(buf.clone())
-                                .send()
-                                .await
-                            {
-                                Ok(part_resp) if part_resp.status().is_success() => {
-                                    let etag = part_resp
-                                        .headers()
-                                        .get("etag")
-                                        .and_then(|v| v.to_str().ok())
-                                        .context("missing ETag header on multipart upload response")?
-                                        .trim_matches('"')
-                                        .to_string();
-                                    etag_opt = Some(etag);
-                                    break;
-                                }
-                                Ok(part_resp) => {
-                                    let st = part_resp.status();
-                                    let body = part_resp.text().await.unwrap_or_default();
-                                    last_err = format!("HTTP {st}: {body}");
-                                    if !st.is_server_error() && st.as_u16() != 429 && st.as_u16() != 408 {
-                                        bail!("LFS multipart PUT part {part_num} failed ({last_err})");
+                            let mut etag_opt: Option<String> = None;
+                            let mut last_err = String::new();
+                            for attempt in 1u32..=8 {
+                                match http
+                                    .put(&part_url)
+                                    .header("Content-Length", part_len)
+                                    .timeout(std::time::Duration::from_secs(180))
+                                    .body(buf.clone())
+                                    .send()
+                                    .await
+                                {
+                                    Ok(part_resp) if part_resp.status().is_success() => {
+                                        let etag = part_resp
+                                            .headers()
+                                            .get("etag")
+                                            .and_then(|v| v.to_str().ok())
+                                            .context("missing ETag header on multipart upload response")?
+                                            .trim_matches('"')
+                                            .to_string();
+                                        etag_opt = Some(etag);
+                                        break;
+                                    }
+                                    Ok(part_resp) => {
+                                        let st = part_resp.status();
+                                        let body = part_resp.text().await.unwrap_or_default();
+                                        last_err = format!("HTTP {st}: {body}");
+                                        if !st.is_server_error() && st.as_u16() != 429 && st.as_u16() != 408 {
+                                            bail!("LFS multipart PUT part {part_num} failed ({last_err})");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        last_err = format!("{e}");
                                     }
                                 }
-                                Err(e) => {
-                                    last_err = format!("{e}");
+                                if attempt < 8 {
+                                    let delay_ms = (1000u64 << (attempt - 1)).min(30_000);
+                                    tracing::warn!(
+                                        part_num,
+                                        attempt,
+                                        delay_ms,
+                                        err = %last_err,
+                                        "retrying LFS multipart PUT part"
+                                    );
+                                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                                 }
                             }
-                            if attempt < 5 {
-                                let delay_ms = 500u64 * (1u64 << (attempt - 1));
-                                tracing::warn!(
-                                    part_num,
-                                    attempt,
-                                    delay_ms,
-                                    err = %last_err,
-                                    "retrying LFS multipart PUT part"
+                            let etag = etag_opt.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "LFS multipart PUT part {part_num} failed after 8 attempts: {last_err}"
+                                )
+                            })?;
+                            let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done % 25 == 0 || done == total_parts {
+                                info!(
+                                    completed = done,
+                                    total_parts,
+                                    pct = format!("{:.1}%", (done as f64) * 100.0 / (total_parts as f64)),
+                                    "LFS multipart upload progress"
                                 );
-                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                             }
-                        }
-                        let etag = etag_opt.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "LFS multipart PUT part {part_num} failed after 5 attempts: {last_err}"
-                            )
-                        })?;
-                        completed_parts.push(json!({
-                            "partNumber": part_num,
-                            "etag": etag,
-                        }));
+                            Ok::<(u64, String), anyhow::Error>((part_num, etag))
+                        });
                     }
+
+                    let mut parts_raw: Vec<(u64, String)> = Vec::with_capacity(total_parts);
+                    while let Some(res) = join_set.join_next().await {
+                        parts_raw.push(res??);
+                    }
+                    parts_raw.sort_by_key(|(n, _)| *n);
+                    let completed_parts: Vec<serde_json::Value> = parts_raw
+                        .into_iter()
+                        .map(|(part_num, etag)| {
+                            json!({
+                                "partNumber": part_num,
+                                "etag": etag,
+                            })
+                        })
+                        .collect();
 
                     // Complete the multipart upload
                     let complete_resp = http
