@@ -5,6 +5,7 @@
 
 #include "runbare_lfm2_moe_kernels.h"
 #include "lfm2_tokenizer.h"
+#include "lfm2_ipc.h"
 
 #include <algorithm>
 #include <chrono>
@@ -475,7 +476,7 @@ struct LFM2MoEEngine {
 };
 
 int main(int argc, char** argv) {
-    std::string modelDir, prompt;
+    std::string modelDir, prompt, unixSock;
     int benchN = 0, maxTokens = 128;
     uint32_t ctxCap = 4096;
 
@@ -483,12 +484,13 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) modelDir = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (a == "--unix-sock" && i + 1 < argc) unixSock = argv[++i];
         else if (a == "--bench" && i + 1 < argc) benchN = atoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) maxTokens = atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) ctxCap = (uint32_t)atoi(argv[++i]);
     }
     if (modelDir.empty()) {
-        fprintf(stderr, "Usage: runbare-lfm2-moe-cuda --model <model_dir> [--bench 512 | --prompt <text> --max-tokens 128] [--ctx 4096]\n");
+        fprintf(stderr, "Usage: runbare-lfm2-moe-cuda --model <model_dir> [--unix-sock <path> | --bench 512 | --prompt <text> --max-tokens 128] [--ctx 4096]\n");
         return 1;
     }
 
@@ -530,6 +532,11 @@ int main(int argc, char** argv) {
         printf("[bench-decode] %d steps in %.2f ms (%.2f ms/tok, %.1f tok/s)\n",
                decSteps, decMs, decMs / decSteps, (double)decSteps / (decMs * 1e-3));
         return 0;
+    }
+
+    if (!unixSock.empty()) {
+        Qwen4Tokenizer tok(modelDir + "/tokenizer.json");
+        return lfm2_ipc::run_unix_ipc(engine, tok, unixSock);
     }
 
     if (!prompt.empty()) {
