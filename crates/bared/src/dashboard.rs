@@ -37,7 +37,7 @@ pub fn sample_gpu_cached() -> Option<GpuStats> {
     {
         return c.stats.clone();
     }
-    let stats = query_nvidia_smi();
+    let stats = query_nvidia_smi().or_else(query_apple_gpu);
     *guard = Some(CachedGpu {
         sampled_at: Instant::now(),
         stats: stats.clone(),
@@ -80,6 +80,52 @@ fn query_nvidia_smi() -> Option<GpuStats> {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     stdout.lines().find_map(parse_nvidia_smi_line)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_ioreg_u64(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"=");
+    let pos = text.find(&needle)?;
+    let rest = &text[pos + needle.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn query_apple_gpu() -> Option<GpuStats> {
+    let out = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let util = parse_ioreg_u64(&text, "Device Utilization %")
+        .or_else(|| parse_ioreg_u64(&text, "Renderer Utilization %"))
+        .map(|v| v.min(100) as u32);
+    let mem_bytes = parse_ioreg_u64(&text, "In use system memory");
+    let mem_mib = mem_bytes.map(|b| b / (1024 * 1024));
+    let brand = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Apple Silicon".to_string());
+    Some(GpuStats {
+        name: format!("{brand} GPU"),
+        utilization_pct: util,
+        temperature_c: None,
+        memory_used_mib: mem_mib,
+        memory_total_mib: None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_apple_gpu() -> Option<GpuStats> {
+    None
 }
 
 pub async fn get_ui() -> impl IntoResponse {

@@ -239,7 +239,9 @@
           document.getElementById('gpu-temp').textContent = gpu.temperature_c != null ? `${gpu.temperature_c}°C` : '—';
           const memTxt = gpu.memory_used_mib != null && gpu.memory_total_mib != null
             ? `${(gpu.memory_used_mib/1024).toFixed(1)}/${(gpu.memory_total_mib/1024).toFixed(1)}G`
-            : 'Unified';
+            : gpu.memory_used_mib != null
+              ? `${(gpu.memory_used_mib/1024).toFixed(1)}G in use`
+              : 'Unified';
           document.getElementById('gpu-sub').textContent = `${gpu.name} · ${memTxt}`;
         }
         renderAreaChart('chart-gpu', gpuHist, 100, gpuUtil > 85 ? 'var(--amber)' : 'var(--green)', 'gGpu');
