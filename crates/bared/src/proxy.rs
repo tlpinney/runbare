@@ -4,7 +4,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use bare_spec::{ErrorResponse, Platform, RequestTrace, RunRequest, VmInstance, VmStatus, resolve_alias};
 use bare_store::Store;
@@ -22,6 +22,7 @@ use tracing::{info, warn};
 
 use crate::anthropic;
 use crate::metrics::{MetricsRegistry, render_prometheus};
+use crate::scheduler::{self, Scheduler, SchedulerPermit, WorkloadMode};
 use crate::supervisor::ShimSupervisor;
 
 #[derive(Clone)]
@@ -29,16 +30,27 @@ pub struct ProxyState {
     pub store: Arc<Store>,
     pub supervisor: Arc<ShimSupervisor>,
     pub metrics: MetricsRegistry,
+    pub scheduler: Scheduler,
     pub openai_listen: Option<String>,
     pub max_loaded_models: Option<usize>,
     pub http: Client,
     pub boot_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
+impl axum::extract::FromRef<ProxyState> for Scheduler {
+    fn from_ref(s: &ProxyState) -> Self {
+        s.scheduler.clone()
+    }
+}
+
 pub fn openai_router(state: ProxyState) -> Router {
     Router::new()
         .route("/metrics", get(prometheus_metrics))
         .route("/v1/models", get(list_models))
+        .route("/v1/scheduler/status", get(scheduler::get_status))
+        .route("/v1/scheduler/heartbeat", post(scheduler::post_heartbeat))
+        .route("/v1/lease", post(scheduler::post_lease))
+        .route("/v1/lease/{id}", delete(scheduler::delete_lease))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic::messages))
         .with_state(state)
@@ -259,6 +271,30 @@ async fn chat_completions(
             .into_response();
     }
 
+    let req_mode = WorkloadMode::parse_header(&headers, WorkloadMode::Streaming);
+    let (req_user, _) = state.scheduler.resolve_user(&headers);
+    let lease_hdr = headers
+        .get("x-runbare-lease")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim());
+    let permit = match state
+        .scheduler
+        .acquire_request_permit_for_user(&req_user, req_mode, lease_hdr, Duration::from_secs(30))
+        .await
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse { error: msg }),
+            )
+                .into_response();
+        }
+    };
+    if permit.wait_ms() >= 50 {
+        info!(user = %req_user, mode = ?req_mode, queue_wait_ms = permit.wait_ms(), "request resumed after scheduler wait");
+    }
+
     let resolved_model = resolve_model_for_proxy(&state, &model, false).await;
     let started = Instant::now();
 
@@ -335,6 +371,7 @@ async fn chat_completions(
         cold_boot_ms,
         started,
         is_sse,
+        Some(permit),
     );
     let body = Body::from_stream(metered);
 
@@ -373,6 +410,7 @@ struct MeteredStream<S> {
     content_tokens: Option<u64>,
     majflt: Option<u64>,
     finished: bool,
+    _permit: Option<SchedulerPermit>,
 }
 
 impl<S> MeteredStream<S> {
@@ -386,6 +424,7 @@ impl<S> MeteredStream<S> {
         cold_boot_ms: f64,
         started: Instant,
         is_sse: bool,
+        permit: Option<SchedulerPermit>,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
@@ -413,6 +452,7 @@ impl<S> MeteredStream<S> {
             content_tokens: None,
             majflt: None,
             finished: false,
+            _permit: permit,
         }
     }
 

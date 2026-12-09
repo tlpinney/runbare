@@ -223,6 +223,19 @@ enum Commands {
         install: bool,
     },
 
+    /// Show active GPU scheduler mode (idle, batch, streaming, benchmark) and connected workers
+    Mode {
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Acquire, release, or run a command under an exclusive benchmark GPU lease
+    Lease {
+        #[command(subcommand)]
+        action: LeaseAction,
+    },
+
     /// Update bare, bared, and bundled shims to the latest GitHub Release (SHA-256 verified)
     #[command(visible_alias = "upgrade")]
     Update {
@@ -235,12 +248,107 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum LeaseAction {
+    /// Acquire an exclusive benchmark GPU lease (pauses batch workers and unloads their VRAM)
+    Acquire {
+        /// Reason / description for the benchmark lease
+        #[arg(long, default_value = "benchmark")]
+        reason: String,
+        /// Lease TTL in seconds (auto-expires if not released)
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+        /// Keep batch worker VRAM resident (only pause between steps)
+        #[arg(long)]
+        keep_batch_vram: bool,
+        /// Also stop all running bared VMs (recommended for external non-runbare benchmarks)
+        #[arg(long)]
+        stop_vms: bool,
+    },
+    /// Release an active benchmark lease (`current` or explicit lease ID)
+    Release {
+        /// Lease ID (or `current`)
+        #[arg(default_value = "current")]
+        id: String,
+        /// Force-release a lease owned by another user
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run a command under an exclusive benchmark lease and auto-release on exit
+    Run {
+        /// Reason / description for the benchmark lease
+        #[arg(long, default_value = "benchmark")]
+        reason: String,
+        /// Lease TTL in seconds
+        #[arg(long, default_value_t = 1800)]
+        ttl: u64,
+        /// Seconds to wait for running batch workers to yield/unload before starting
+        #[arg(long, default_value_t = 10)]
+        settle_secs: u64,
+        /// Keep batch worker VRAM resident
+        #[arg(long)]
+        keep_batch_vram: bool,
+        /// Also stop all running bared VMs before running the external command
+        #[arg(long)]
+        stop_vms: bool,
+        /// Command and arguments to execute under the exclusive lease
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// Wait for an off-peak window, streaming idle period, and/or batch drain, then run a command under an exclusive lease
+    Schedule {
+        /// Optional local wall-clock window in 24h HH:MM-HH:MM (e.g. 02:00-06:00 or 23:00-05:00)
+        #[arg(long)]
+        window: Option<String>,
+        /// Require interactive streaming chat to be idle for at least this duration (e.g. 15m, 90s, 1h)
+        #[arg(long, default_value = "15m")]
+        after_idle: String,
+        /// Wait until in-flight batch requests and active batch workers have drained
+        #[arg(long)]
+        when_batch_drains: bool,
+        /// Poll interval in seconds while waiting for off-peak conditions
+        #[arg(long, default_value_t = 5)]
+        poll_secs: u64,
+        /// Reason / description for the scheduled lease
+        #[arg(long, default_value = "scheduled-benchmark")]
+        reason: String,
+        /// Lease TTL in seconds once acquired
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+        /// Seconds to wait for batch workers to yield/unload after lease acquisition
+        #[arg(long, default_value_t = 10)]
+        settle_secs: u64,
+        /// Keep batch worker VRAM resident
+        #[arg(long)]
+        keep_batch_vram: bool,
+        /// Also stop all running bared VMs before running the command
+        #[arg(long)]
+        stop_vms: bool,
+        /// Command and arguments to execute once conditions are met
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let sock = cli
-        .socket
-        .unwrap_or_else(|| Store::default_root().join("bared.sock"));
+    let sock = cli.socket.unwrap_or_else(|| {
+        if let Ok(env_sock) = std::env::var("RUNBARE_SOCKET")
+            && !env_sock.is_empty()
+        {
+            return PathBuf::from(env_sock);
+        }
+        let user_sock = Store::default_root().join("bared.sock");
+        if user_sock.exists() {
+            return user_sock;
+        }
+        let sys_sock = PathBuf::from("/run/runbare/bared.sock");
+        if sys_sock.exists() {
+            return sys_sock;
+        }
+        user_sock
+    });
 
     match cli.command {
         Commands::Info => {
@@ -260,6 +368,247 @@ async fn main() -> Result<()> {
                 println!("openai_proxy: http://{oai}");
             }
         }
+        Commands::Mode { json: as_json } => {
+            let st: serde_json::Value =
+                uds_json(&sock, Method::GET, "/v1/scheduler/status", None::<&()>).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "active_mode:        {}",
+                    st["active_mode"].as_str().unwrap_or("unknown")
+                );
+                println!(
+                    "streaming_inflight: {} (idle={}s)",
+                    st["streaming_inflight"].as_u64().unwrap_or(0),
+                    st["streaming_idle_secs"].as_u64().unwrap_or(0),
+                );
+                println!(
+                    "batch_inflight:     {}",
+                    st["batch_inflight"].as_u64().unwrap_or(0)
+                );
+                println!(
+                    "yield_batch:        {} (unload_vram={})",
+                    st["should_yield_batch"].as_bool().unwrap_or(false),
+                    st["should_unload_batch_vram"].as_bool().unwrap_or(false)
+                );
+                if let Some(l) = st.get("benchmark_lease").and_then(|v| v.as_object()) {
+                    println!(
+                        "benchmark_lease:    {} (owner={}, reason={}, remaining={}s)",
+                        l.get("lease_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                        l.get("owner").and_then(|v| v.as_str()).unwrap_or("-"),
+                        l.get("reason").and_then(|v| v.as_str()).unwrap_or("-"),
+                        l.get("remaining_secs").and_then(|v| v.as_u64()).unwrap_or(0),
+                    );
+                }
+                if let Some(users) = st.get("active_users").and_then(|v| v.as_array()) {
+                    if !users.is_empty() {
+                        println!("active_users:");
+                        for u in users {
+                            println!(
+                                "  - {} (streaming={}, batch={})",
+                                u["user"].as_str().unwrap_or("-"),
+                                u["streaming_inflight"].as_u64().unwrap_or(0),
+                                u["batch_inflight"].as_u64().unwrap_or(0),
+                            );
+                        }
+                    }
+                }
+                if let Some(workers) = st.get("batch_workers").and_then(|v| v.as_array()) {
+                    if !workers.is_empty() {
+                        println!("batch_workers:");
+                        for w in workers {
+                            println!(
+                                "  - {} [{}] state={} ({})",
+                                w["worker_id"].as_str().unwrap_or("-"),
+                                w["kind"].as_str().unwrap_or("batch"),
+                                w["state"].as_str().unwrap_or("-"),
+                                w["detail"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                }
+                if let Some(events) = st.get("recent_events").and_then(|v| v.as_array()) {
+                    if !events.is_empty() {
+                        println!("recent_events:");
+                        for e in events.iter().take(5) {
+                            println!(
+                                "  - {} {} user={} ({})",
+                                e["timestamp"].as_str().unwrap_or("-"),
+                                e["kind"].as_str().unwrap_or("-"),
+                                e["user"].as_str().unwrap_or("-"),
+                                e["detail"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Lease { action } => match action {
+            LeaseAction::Acquire {
+                reason,
+                ttl,
+                keep_batch_vram,
+                stop_vms,
+            } => {
+                let body = serde_json::json!({
+                    "mode": "benchmark",
+                    "owner": std::env::var("USER").unwrap_or_else(|_| "cli".into()),
+                    "reason": reason,
+                    "ttl_secs": ttl,
+                    "unload_batch_vram": !keep_batch_vram,
+                });
+                let resp: serde_json::Value =
+                    uds_json(&sock, Method::POST, "/v1/lease", Some(&body)).await?;
+                if stop_vms {
+                    if let Ok(vms) = uds_json::<(), Vec<VmInstance>>(&sock, Method::GET, "/v1/vms", None).await {
+                        for vm in vms {
+                            let p = format!("/v1/vms/{}/stop", vm.id);
+                            let _ = uds_empty(&sock, Method::POST, &p).await;
+                        }
+                    }
+                }
+                println!(
+                    "acquired benchmark lease {} (ttl={}s, unload_batch_vram={}, stop_vms={})",
+                    resp["lease_id"].as_str().unwrap_or("-"),
+                    resp["ttl_secs"].as_u64().unwrap_or(ttl),
+                    resp["unload_batch_vram"].as_bool().unwrap_or(true),
+                    stop_vms,
+                );
+            }
+            LeaseAction::Release { id, force } => {
+                let owner = std::env::var("USER").unwrap_or_else(|_| "cli".into());
+                let path = format!(
+                    "/v1/lease/{id}?owner={}&force={force}",
+                    url_encode(&owner)
+                );
+                let _: serde_json::Value =
+                    uds_json(&sock, Method::DELETE, &path, None::<&()>).await?;
+                println!("released lease {id}");
+            }
+            LeaseAction::Run {
+                reason,
+                ttl,
+                settle_secs,
+                keep_batch_vram,
+                stop_vms,
+                cmd,
+            } => {
+                run_under_exclusive_lease(
+                    &sock,
+                    &reason,
+                    ttl,
+                    settle_secs,
+                    keep_batch_vram,
+                    stop_vms,
+                    &cmd,
+                )
+                .await?;
+            }
+            LeaseAction::Schedule {
+                window,
+                after_idle,
+                when_batch_drains,
+                poll_secs,
+                reason,
+                ttl,
+                settle_secs,
+                keep_batch_vram,
+                stop_vms,
+                cmd,
+            } => {
+                let min_idle_secs = parse_duration_secs(&after_idle)?;
+                let parsed_window = match &window {
+                    Some(w) => Some(parse_hhmm_window(w)?),
+                    None => None,
+                };
+                let poll = std::time::Duration::from_secs(poll_secs.max(1));
+                eprintln!(
+                    "[bare lease schedule] queued '{}' (window={}, after_idle={}s, when_batch_drains={}, stop_vms={})",
+                    reason,
+                    window.as_deref().unwrap_or("anytime"),
+                    min_idle_secs,
+                    when_batch_drains,
+                    stop_vms
+                );
+                let mut last_wait_msg = String::new();
+                loop {
+                    let window_ok = match parsed_window {
+                        Some((start, end)) => in_time_window(local_minutes_since_midnight(), start, end),
+                        None => true,
+                    };
+                    if !window_ok {
+                        let msg = format!(
+                            "[bare lease schedule] waiting for local window {}",
+                            window.as_deref().unwrap_or("")
+                        );
+                        if msg != last_wait_msg {
+                            eprintln!("{msg}");
+                            last_wait_msg = msg;
+                        }
+                        tokio::time::sleep(poll).await;
+                        continue;
+                    }
+
+                    let st: serde_json::Value = uds_json(
+                        &sock,
+                        Method::GET,
+                        "/v1/scheduler/status",
+                        None::<&()>,
+                    )
+                    .await?;
+
+                    let lease_busy = st.get("benchmark_lease").is_some_and(|v| !v.is_null());
+                    let streaming_inflight = st["streaming_inflight"].as_u64().unwrap_or(0);
+                    let streaming_idle_secs = st["streaming_idle_secs"].as_u64().unwrap_or(0);
+                    let batch_inflight = st["batch_inflight"].as_u64().unwrap_or(0);
+                    let batch_workers_running = st["batch_workers"]
+                        .as_array()
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|w| w["state"].as_str() == Some("running"))
+                        });
+
+                    let idle_ok = streaming_inflight == 0 && streaming_idle_secs >= min_idle_secs;
+                    let batch_ok =
+                        !when_batch_drains || (batch_inflight == 0 && !batch_workers_running);
+
+                    if !lease_busy && idle_ok && batch_ok {
+                        eprintln!(
+                            "[bare lease schedule] conditions met (streaming_idle={}s, batch_drained={}) — acquiring lease",
+                            streaming_idle_secs, batch_ok
+                        );
+                        break;
+                    }
+
+                    let msg = format!(
+                        "[bare lease schedule] waiting: lease_busy={} streaming_inflight={} idle={}/{}s batch_inflight={} workers_running={}",
+                        lease_busy,
+                        streaming_inflight,
+                        streaming_idle_secs,
+                        min_idle_secs,
+                        batch_inflight,
+                        batch_workers_running
+                    );
+                    if msg != last_wait_msg {
+                        eprintln!("{msg}");
+                        last_wait_msg = msg;
+                    }
+                    tokio::time::sleep(poll).await;
+                }
+
+                run_under_exclusive_lease(
+                    &sock,
+                    &reason,
+                    ttl,
+                    settle_secs,
+                    keep_batch_vram,
+                    stop_vms,
+                    &cmd,
+                )
+                .await?;
+            }
+        },
         Commands::Pull {
             reference,
             platform,
@@ -1050,4 +1399,165 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+async fn run_under_exclusive_lease(
+    sock: &Path,
+    reason: &str,
+    ttl: u64,
+    settle_secs: u64,
+    keep_batch_vram: bool,
+    stop_vms: bool,
+    cmd: &[String],
+) -> Result<()> {
+    let body = serde_json::json!({
+        "mode": "benchmark",
+        "owner": std::env::var("USER").unwrap_or_else(|_| "cli".into()),
+        "reason": reason,
+        "ttl_secs": ttl,
+        "unload_batch_vram": !keep_batch_vram,
+    });
+    let resp: serde_json::Value =
+        uds_json(sock, Method::POST, "/v1/lease", Some(&body)).await?;
+    let lease_id = resp["lease_id"]
+        .as_str()
+        .context("missing lease_id in bared response")?
+        .to_string();
+    eprintln!("[bare lease] acquired exclusive benchmark lease {lease_id} (ttl={ttl}s)");
+
+    if stop_vms {
+        if let Ok(vms) = uds_json::<(), Vec<VmInstance>>(sock, Method::GET, "/v1/vms", None).await {
+            for vm in vms {
+                eprintln!(
+                    "[bare lease] stopping running VM {} ({}) for exclusive GPU",
+                    vm.id, vm.image_ref
+                );
+                let p = format!("/v1/vms/{}/stop", vm.id);
+                let _ = uds_empty(sock, Method::POST, &p).await;
+            }
+        }
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(settle_secs);
+    while std::time::Instant::now() < deadline {
+        if let Ok(st) = uds_json::<(), serde_json::Value>(
+            sock,
+            Method::GET,
+            "/v1/scheduler/status",
+            None,
+        )
+        .await
+        {
+            let any_running = st["batch_workers"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .any(|w| w["state"].as_str() == Some("running"))
+            });
+            if !any_running {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
+    let status = tokio::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .env("RUNBARE_LEASE_ID", &lease_id)
+        .env("RUNBARE_MODE", "benchmark")
+        .status()
+        .await;
+
+    let rel_path = format!("/v1/lease/{lease_id}");
+    let _ = uds_json::<(), serde_json::Value>(sock, Method::DELETE, &rel_path, None).await;
+    eprintln!("[bare lease] released benchmark lease {lease_id}");
+
+    let exit = status.with_context(|| format!("failed to execute {}", cmd[0]))?;
+    if !exit.success() {
+        std::process::exit(exit.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn parse_duration_secs(s: &str) -> Result<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        bail!("empty duration");
+    }
+    if let Some(v) = t.strip_suffix('s') {
+        return v.parse::<u64>().context("invalid seconds duration");
+    }
+    if let Some(v) = t.strip_suffix('m') {
+        return Ok(v.parse::<u64>().context("invalid minutes duration")? * 60);
+    }
+    if let Some(v) = t.strip_suffix('h') {
+        return Ok(v.parse::<u64>().context("invalid hours duration")? * 3600);
+    }
+    t.parse::<u64>().context("invalid duration (use e.g. 90s, 15m, 1h)")
+}
+
+fn parse_hhmm(s: &str) -> Result<u32> {
+    let (h, m) = s
+        .trim()
+        .split_once(':')
+        .context("expected HH:MM format")?;
+    let h: u32 = h.parse().context("invalid hour")?;
+    let m: u32 = m.parse().context("invalid minute")?;
+    if h >= 24 || m >= 60 {
+        bail!("time out of range: {s}");
+    }
+    Ok(h * 60 + m)
+}
+
+fn parse_hhmm_window(s: &str) -> Result<(u32, u32)> {
+    let (a, b) = s
+        .trim()
+        .split_once('-')
+        .context("expected HH:MM-HH:MM window (e.g. 02:00-06:00)")?;
+    Ok((parse_hhmm(a)?, parse_hhmm(b)?))
+}
+
+fn in_time_window(now_mins: u32, start_mins: u32, end_mins: u32) -> bool {
+    if start_mins == end_mins {
+        return true;
+    }
+    if start_mins < end_mins {
+        now_mins >= start_mins && now_mins < end_mins
+    } else {
+        // Overnight window, e.g. 23:00-05:00
+        now_mins >= start_mins || now_mins < end_mins
+    }
+}
+
+fn local_minutes_since_midnight() -> u32 {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    now.hour() * 60 + now.minute()
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("90s").unwrap(), 90);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("45").unwrap(), 45);
+        assert!(parse_duration_secs("abc").is_err());
+    }
+
+    #[test]
+    fn parses_and_checks_windows() {
+        let (s, e) = parse_hhmm_window("02:00-06:00").unwrap();
+        assert!(!in_time_window(1 * 60 + 59, s, e));
+        assert!(in_time_window(2 * 60, s, e));
+        assert!(in_time_window(5 * 60 + 59, s, e));
+        assert!(!in_time_window(6 * 60, s, e));
+
+        // Overnight wrap-around window
+        let (os, oe) = parse_hhmm_window("23:00-05:00").unwrap();
+        assert!(in_time_window(23 * 60 + 30, os, oe));
+        assert!(in_time_window(2 * 60 + 15, os, oe));
+        assert!(!in_time_window(12 * 60, os, oe));
+    }
 }

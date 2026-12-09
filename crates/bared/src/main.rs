@@ -2,6 +2,7 @@ mod anthropic;
 mod engine_ipc;
 mod metrics;
 mod proxy;
+mod scheduler;
 mod supervisor;
 
 use anyhow::Result;
@@ -31,6 +32,7 @@ use tracing::{info, warn};
 
 use crate::metrics::MetricsRegistry;
 use crate::proxy::{ProxyState, evict_idle_for_capacity, openai_router};
+use crate::scheduler::Scheduler;
 use crate::supervisor::ShimSupervisor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -84,6 +86,10 @@ struct Args {
     /// Enable verbose debug logging (bared=debug, bare_registry=debug)
     #[arg(long)]
     debug: bool,
+
+    /// Optional users.toml mapping API keys to usernames/roles (defaults to /etc/runbare/users.toml if present)
+    #[arg(long)]
+    users_file: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -92,9 +98,16 @@ struct AppState {
     registry: Arc<RegistryClient>,
     supervisor: Arc<ShimSupervisor>,
     metrics: MetricsRegistry,
+    scheduler: Scheduler,
     openai_listen: Option<String>,
     mode: DaemonMode,
     max_loaded_models: Option<usize>,
+}
+
+impl axum::extract::FromRef<AppState> for Scheduler {
+    fn from_ref(s: &AppState) -> Self {
+        s.scheduler.clone()
+    }
 }
 
 #[tokio::main]
@@ -171,11 +184,18 @@ async fn main() -> Result<()> {
         },
     };
 
+    let default_users_path = PathBuf::from("/etc/runbare/users.toml");
+    let users_path = args
+        .users_file
+        .as_deref()
+        .or_else(|| default_users_path.exists().then_some(default_users_path.as_path()));
+    let scheduler = Scheduler::with_users_file(users_path);
     let state = AppState {
         store: Arc::clone(&store),
         registry,
         supervisor: Arc::clone(&supervisor),
         metrics: metrics.clone(),
+        scheduler: scheduler.clone(),
         openai_listen: openai_listen.clone(),
         mode: args.mode,
         max_loaded_models,
@@ -185,6 +205,10 @@ async fn main() -> Result<()> {
         .route("/v1/health", get(health))
         .route("/v1/stats", get(stats))
         .route("/v1/traces", get(list_traces))
+        .route("/v1/scheduler/status", get(scheduler::get_status))
+        .route("/v1/scheduler/heartbeat", post(scheduler::post_heartbeat))
+        .route("/v1/lease", post(scheduler::post_lease))
+        .route("/v1/lease/{id}", delete(scheduler::delete_lease))
         .route("/v1/images", get(list_images).delete(delete_image))
         .route("/v1/images/pull", post(pull_image))
         .route("/v1/images/push", post(push_image))
@@ -215,6 +239,7 @@ async fn main() -> Result<()> {
             store: Arc::clone(&store),
             supervisor: Arc::clone(&supervisor),
             metrics: metrics.clone(),
+            scheduler: scheduler.clone(),
             openai_listen: Some(addr.clone()),
             max_loaded_models,
             http: reqwest::Client::new(),

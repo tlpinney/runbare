@@ -35,6 +35,35 @@ pub async fn messages(
         );
     }
 
+    let req_mode = crate::scheduler::WorkloadMode::parse_header(
+        &headers,
+        crate::scheduler::WorkloadMode::Streaming,
+    );
+    let (req_user, _) = state.scheduler.resolve_user(&headers);
+    let lease_hdr = headers
+        .get("x-runbare-lease")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim());
+    let _permit = match state
+        .scheduler
+        .acquire_request_permit_for_user(
+            &req_user,
+            req_mode,
+            lease_hdr,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            return anthropic_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                &msg,
+            );
+        }
+    };
+
     let resolved_model = resolve_model_for_proxy(&state, &requested_model, true).await;
     let started = Instant::now();
 
