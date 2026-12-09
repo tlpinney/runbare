@@ -13,7 +13,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
@@ -36,6 +38,7 @@ struct StackedMoERef {
     const void* w = nullptr;
     const void* s = nullptr;
     const float* s2 = nullptr;
+    bool on_mmap = false;
 };
 
 struct LayerWeights {
@@ -173,6 +176,16 @@ struct Nemotron3Engine {
     int32_t* d_partIdx = nullptr;
     int32_t* d_outIds = nullptr;
 
+    // Reusable managed staging buffer for any MoE layers spilled onto mmap (eliminates HMM page faults!)
+    static constexpr uint32_t STAGE_MAX_EX = 88; // up to B=4 * 22 active experts
+    uint8_t* d_stage_up_w = nullptr;
+    uint8_t* d_stage_up_s = nullptr;
+    float*   d_stage_up_s2 = nullptr;
+    uint8_t* d_stage_dn_w = nullptr;
+    uint8_t* d_stage_dn_s = nullptr;
+    float*   d_stage_dn_s2 = nullptr;
+    int32_t* d_stage_ids = nullptr;
+
     bool init(const std::string& cachePath, uint32_t ctx) {
         ctxCap = ctx;
         int fd = open(cachePath.c_str(), O_RDONLY);
@@ -198,52 +211,95 @@ struct Nemotron3Engine {
         }
 
         weightBytes = hdr.data_total_bytes;
-        weightPool = (uint8_t*)rb_nem3_alloc_managed(weightBytes);
-        if (!weightPool) { close(fd); return false; }
-
-        // 8-thread parallel pread directly into unified memory
-        const int nThreads = 8;
-        std::vector<std::thread> workers;
-        size_t chunk = (weightBytes + nThreads - 1) / nThreads;
-        for (int t = 0; t < nThreads; ++t) {
-            size_t s = (size_t)t * chunk;
-            size_t e = std::min(s + chunk, weightBytes);
-            if (s >= e) break;
-            workers.emplace_back([&, s, e]() {
-                size_t off = s;
-                while (off < e) {
-                    size_t want = std::min((size_t)(16 * 1024 * 1024), e - off);
-                    ssize_t n = pread(fd, weightPool + off, want, (off_t)(hdr.data_base_offset + off));
-                    if (n <= 0) break;
-                    off += (size_t)n;
+        // Budget-aware hybrid loader:
+        // Put as much of the cache as fits in (MemAvailable - 5 GiB) into cudaMallocManaged
+        // via 8-thread pread (full 273 GB/s GB10 bandwidth, zero HMM page faults!), and fall
+        // back to file-backed mmap only for any tail bytes that exceed current free RAM!
+        size_t memAvailBytes = 0;
+        if (FILE* mf = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), mf)) {
+                unsigned long long kb = 0;
+                if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    memAvailBytes = (size_t)kb * 1024ULL;
+                    break;
                 }
-            });
+            }
+            fclose(mf);
         }
-        for (auto& w : workers) w.join();
+        const size_t safetyMargin = 4ULL * 1024 * 1024 * 1024;
+        size_t managedBudget = (memAvailBytes > safetyMargin) ? (memAvailBytes - safetyMargin) : 0;
+
+        struct stat st{};
+        fstat(fd, &st);
+        void* mapped = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) { perror("mmap"); close(fd); return false; }
+        madvise(mapped, (size_t)st.st_size, MADV_HUGEPAGE);
+        uint8_t* mmapData = (uint8_t*)rb_nem3_register_host((uint8_t*)mapped + hdr.data_base_offset, weightBytes);
+
+        // Compute how many bytes from offset 0 fit in managedBudget (rounded down to 64B)
+        size_t managedBytes = std::min(weightBytes, managedBudget) & ~63ULL;
+        uint8_t* managedPool = nullptr;
+        if (managedBytes > 0) {
+            managedPool = (uint8_t*)rb_nem3_alloc_managed(managedBytes);
+            if (managedPool) {
+                const int nThreads = 8;
+                std::vector<std::thread> workers;
+                size_t chunk = (managedBytes + nThreads - 1) / nThreads;
+                for (int t = 0; t < nThreads; ++t) {
+                    size_t s = (size_t)t * chunk;
+                    size_t e = std::min(s + chunk, managedBytes);
+                    if (s >= e) break;
+                    workers.emplace_back([&, s, e]() {
+                        size_t off = s;
+                        while (off < e) {
+                            size_t want = std::min((size_t)(16 * 1024 * 1024), e - off);
+                            ssize_t n = pread(fd, managedPool + off, want, (off_t)(hdr.data_base_offset + off));
+                            if (n <= 0) break;
+                            off += (size_t)n;
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+            } else {
+                managedBytes = 0;
+            }
+        }
         close(fd);
+        fprintf(stderr, "[runbare-nemotron3-cuda] RAM budget: avail=%.1f GiB -> managed=%.2f GiB + mmap=%.2f GiB\n",
+                (double)memAvailBytes / (1024.0 * 1024.0 * 1024.0),
+                (double)managedBytes / (1024.0 * 1024.0 * 1024.0),
+                (double)(weightBytes - managedBytes) / (1024.0 * 1024.0 * 1024.0));
+
+        auto ptr_at = [&](uint64_t off, uint64_t len) -> const void* {
+            if (managedPool && off + len <= managedBytes) return managedPool + off;
+            return mmapData + off;
+        };
 
         std::unordered_map<std::string, nem3_cache::TensorEntry> emap;
         emap.reserve(entries.size() * 2);
         for (const auto& e : entries) emap[e.name] = e;
 
         auto get_raw = [&](const std::string& name) -> const void* {
-            return weightPool + emap.at(name).data_offset;
+            const auto& e = emap.at(name);
+            return ptr_at(e.data_offset, e.data_bytes);
         };
         auto get_lin = [&](const std::string& name) -> LinearRef {
             const auto& e = emap.at(name);
             LinearRef r;
             r.kind = e.kind;
             r.scale = e.scale;
-            r.w = weightPool + e.data_offset;
-            r.s = (e.scale_bytes > 0) ? (weightPool + e.scale_offset) : nullptr;
+            r.w = ptr_at(e.data_offset, e.data_bytes);
+            r.s = (e.scale_bytes > 0) ? ptr_at(e.scale_offset, e.scale_bytes) : nullptr;
             return r;
         };
         auto get_moe = [&](const std::string& name) -> StackedMoERef {
             const auto& e = emap.at(name);
             StackedMoERef r;
-            r.w = weightPool + e.data_offset;
-            r.s = weightPool + e.scale_offset;
-            r.s2 = (const float*)(weightPool + e.s2_offset);
+            r.w = ptr_at(e.data_offset, e.data_bytes);
+            r.s = ptr_at(e.scale_offset, e.scale_bytes);
+            r.s2 = (const float*)ptr_at(e.s2_offset, e.s2_bytes);
+            r.on_mmap = !(managedPool && (e.s2_offset + e.s2_bytes <= managedBytes));
             return r;
         };
 
@@ -287,13 +343,13 @@ struct Nemotron3Engine {
             }
         }
 
-        // Allocate persistent states (5-slot zero-copy ring per Mamba-2 layer)
-        convRing.resize((size_t)numMamba * RING_SLOTS);
-        ssmRing.resize((size_t)numMamba * RING_SLOTS);
+        // Allocate persistent states (1 slot initially; slots 1..4 allocated only if --mtp is loaded!)
+        convRing.assign((size_t)numMamba * RING_SLOTS, nullptr);
+        ssmRing.assign((size_t)numMamba * RING_SLOTS, nullptr);
         curSlot.assign(numMamba, 0);
-        for (uint32_t i = 0; i < numMamba * RING_SLOTS; ++i) {
-            convRing[i] = rb_nem3_alloc_device((size_t)MAMBA_CONV_DIM * (MAMBA_CONV_K - 1) * 2);
-            ssmRing[i]  = (float*)rb_nem3_alloc_device((size_t)MAMBA_H * MAMBA_P * MAMBA_N * sizeof(float));
+        for (uint32_t i = 0; i < numMamba; ++i) {
+            convRing[(size_t)i * RING_SLOTS] = rb_nem3_alloc_device((size_t)MAMBA_CONV_DIM * (MAMBA_CONV_K - 1) * 2);
+            ssmRing[(size_t)i * RING_SLOTS]  = (float*)rb_nem3_alloc_device((size_t)MAMBA_H * MAMBA_P * MAMBA_N * sizeof(float));
         }
         kCaches.resize(numAttn);
         vCaches.resize(numAttn);
@@ -327,6 +383,15 @@ struct Nemotron3Engine {
         d_partVal   = (float*)rb_nem3_alloc_device((size_t)MAX_B * NUM_LM_TG * sizeof(float));
         d_partIdx   = (int32_t*)rb_nem3_alloc_device((size_t)MAX_B * NUM_LM_TG * sizeof(int32_t));
         d_outIds    = (int32_t*)rb_nem3_alloc_device((size_t)MAX_B * sizeof(int32_t));
+
+        // Allocate reusable managed staging buffers (~260 MB for up to 88 unique experts, zero HMM faults!)
+        d_stage_up_w  = (uint8_t*)rb_nem3_alloc_managed((size_t)STAGE_MAX_EX * MOE_I * (MOE_L / 2));
+        d_stage_up_s  = (uint8_t*)rb_nem3_alloc_managed((size_t)STAGE_MAX_EX * MOE_I * (MOE_L / 16));
+        d_stage_up_s2 = (float*)  rb_nem3_alloc_managed((size_t)STAGE_MAX_EX * sizeof(float));
+        d_stage_dn_w  = (uint8_t*)rb_nem3_alloc_managed((size_t)STAGE_MAX_EX * MOE_L * (MOE_I / 2));
+        d_stage_dn_s  = (uint8_t*)rb_nem3_alloc_managed((size_t)STAGE_MAX_EX * MOE_L * (MOE_I / 16));
+        d_stage_dn_s2 = (float*)  rb_nem3_alloc_managed((size_t)STAGE_MAX_EX * sizeof(float));
+        d_stage_ids   = (int32_t*)rb_nem3_alloc_device((size_t)MAX_B * MOE_TOPK * sizeof(int32_t));
 
         reset();
         return true;
@@ -396,6 +461,13 @@ struct Nemotron3Engine {
         d_mtp_hn = rb_nem3_alloc_device((size_t)D * 2);
         d_mtp_eh = rb_nem3_alloc_device((size_t)2 * D * 2);
         d_mtp_h  = rb_nem3_alloc_device((size_t)D * 2);
+        // Allocate extra 4 Mamba-2 ring slots for zero-copy MTP verify rollback
+        for (uint32_t i = 0; i < numMamba; ++i) {
+            for (uint32_t s = 1; s < RING_SLOTS; ++s) {
+                convRing[(size_t)i * RING_SLOTS + s] = rb_nem3_alloc_device((size_t)MAMBA_CONV_DIM * (MAMBA_CONV_K - 1) * 2);
+                ssmRing[(size_t)i * RING_SLOTS + s]  = (float*)rb_nem3_alloc_device((size_t)MAMBA_H * MAMBA_P * MAMBA_N * sizeof(float));
+            }
+        }
         hasMtp = true;
         draftK = std::max(0, std::min(3, k));
         return true;
@@ -412,13 +484,82 @@ struct Nemotron3Engine {
         rb_nem3_sync();
     }
 
-    int32_t forward_chunk(const std::vector<int32_t>& toks, bool computeLastLogit) {
+    void run_moe_routed(const LayerWeights& lw, uint32_t B) {
+        if (!lw.moe_up.on_mmap && !lw.moe_dn.on_mmap) {
+            rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                       d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
+            rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                         d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                         B, MOE_TOPK, MOE_L, MOE_I);
+            return;
+        }
+        // Spilled MoE layer: stage ONLY active unique experts from Linux page cache into managed buffer!
+        // Process in micro-batches of <= 4 tokens so unique active experts <= 88 (STAGE_MAX_EX).
+        rb_nem3_sync();
+        std::vector<int32_t> h_ids((size_t)B * MOE_TOPK);
+        rb_nem3_memcpy_d2h(h_ids.data(), d_topk_ids, h_ids.size() * sizeof(int32_t));
+
+        const size_t up_w_e = (size_t)MOE_I * (MOE_L / 2);
+        const size_t up_s_e = (size_t)MOE_I * (MOE_L / 16);
+        const size_t dn_w_e = (size_t)MOE_L * (MOE_I / 2);
+        const size_t dn_s_e = (size_t)MOE_L * (MOE_I / 16);
+
+        for (uint32_t b0 = 0; b0 < B; b0 += 4) {
+            uint32_t bm = std::min(4u, B - b0);
+            int32_t ex_to_slot[MOE_E];
+            memset(ex_to_slot, -1, sizeof(ex_to_slot));
+            std::vector<int32_t> unique_ex;
+            unique_ex.reserve(bm * MOE_TOPK);
+            std::vector<int32_t> remapped((size_t)bm * MOE_TOPK);
+            for (uint32_t i = 0; i < bm * MOE_TOPK; ++i) {
+                int32_t e = h_ids[(size_t)b0 * MOE_TOPK + i];
+                int32_t sl = ex_to_slot[e];
+                if (sl < 0) {
+                    sl = (int32_t)unique_ex.size();
+                    ex_to_slot[e] = sl;
+                    unique_ex.push_back(e);
+                }
+                remapped[i] = sl;
+            }
+            const size_t nU = unique_ex.size();
+            const int nT = std::min((int)nU, 8);
+            std::vector<std::thread> ths;
+            ths.reserve(nT);
+            for (int t = 0; t < nT; ++t) {
+                ths.emplace_back([&, t]() {
+                    for (size_t u = (size_t)t; u < nU; u += (size_t)nT) {
+                        int32_t e = unique_ex[u];
+                        memcpy(d_stage_up_w + u * up_w_e, (const uint8_t*)lw.moe_up.w + (size_t)e * up_w_e, up_w_e);
+                        memcpy(d_stage_up_s + u * up_s_e, (const uint8_t*)lw.moe_up.s + (size_t)e * up_s_e, up_s_e);
+                        d_stage_up_s2[u] = lw.moe_up.s2[e];
+                        memcpy(d_stage_dn_w + u * dn_w_e, (const uint8_t*)lw.moe_dn.w + (size_t)e * dn_w_e, dn_w_e);
+                        memcpy(d_stage_dn_s + u * dn_s_e, (const uint8_t*)lw.moe_dn.s + (size_t)e * dn_s_e, dn_s_e);
+                        d_stage_dn_s2[u] = lw.moe_dn.s2[e];
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+            rb_nem3_memcpy_h2d(d_stage_ids, remapped.data(), remapped.size() * sizeof(int32_t));
+            rb_nem3_moe_up_relu2_nvfp4(d_stage_up_w, d_stage_up_s, d_stage_up_s2,
+                                       (const uint8_t*)d_z + (size_t)b0 * MOE_L * 2, d_stage_ids, d_moe_inter,
+                                       bm, MOE_TOPK, MOE_I, MOE_L);
+            rb_nem3_moe_down_accum_nvfp4(d_stage_dn_w, d_stage_dn_s, d_stage_dn_s2,
+                                         d_moe_inter, d_stage_ids, d_topk_wts + (size_t)b0 * MOE_TOPK,
+                                         (uint8_t*)d_z_out + (size_t)b0 * MOE_L * 2,
+                                         bm, MOE_TOPK, MOE_L, MOE_I);
+            rb_nem3_sync();
+        }
+    }
+
+    int32_t forward_chunk(const std::vector<int32_t>& toks, bool computeLastLogit, bool profile = false) {
         uint32_t B = (uint32_t)toks.size();
         rb_nem3_memcpy_h2d(d_ids, toks.data(), B * sizeof(int32_t));
         rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
 
+        double t_mamba = 0, t_moe_routed = 0, t_moe_shared = 0, t_attn = 0, t_last_moe = 0;
         for (uint32_t l = 0; l < NLAYERS; ++l) {
             const auto& lw = layers[l];
+            double tl0 = profile ? (rb_nem3_sync(), now_ms()) : 0.0;
             rb_nem3_rmsnorm_bf16(d_H, lw.norm, d_norm, B, D, EPS);
             if (lw.type == 'M') {
                 int mi = mambaIdx[l];
@@ -432,21 +573,25 @@ struct Nemotron3Engine {
                                               DT_MIN, EPS);
                 run_linear(lw.out_proj, d_m_y, d_delta, B, D, MAMBA_D_INNER);
                 rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                if (profile) { rb_nem3_sync(); t_mamba += now_ms() - tl0; }
             } else if (lw.type == 'E') {
                 rb_nem3_router_topk(lw.gate_w, lw.gate_bias, d_norm, d_topk_ids, d_topk_wts,
                                     B, MOE_E, D, MOE_TOPK, MOE_SCALE);
                 run_linear(lw.fc1, d_norm, d_z, B, MOE_L, D);
-                rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
-                                           d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
-                rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
-                                             d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
-                                             B, MOE_TOPK, MOE_L, MOE_I);
+                run_moe_routed(lw, B);
                 run_linear(lw.fc2, d_z_out, d_delta, B, D, MOE_L);
+                double tm1 = profile ? (rb_nem3_sync(), now_ms()) : 0.0;
+                if (profile) {
+                    double dt = tm1 - tl0;
+                    t_moe_routed += dt;
+                    if (l >= 85) t_last_moe += dt;
+                }
                 run_linear(lw.sh_up, d_norm, d_sh_inter, B, MOE_SH_I, D);
                 rb_nem3_relu2_bf16(d_sh_inter, B * MOE_SH_I);
                 run_linear(lw.sh_dn, d_sh_inter, d_sh_out, B, D, MOE_SH_I);
                 rb_nem3_residual_add_bf16(d_delta, d_sh_out, B * D);
                 rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                if (profile) { rb_nem3_sync(); t_moe_shared += now_ms() - tm1; }
             } else if (lw.type == '*') {
                 int ai = attnIdx[l];
                 run_linear(lw.q_proj, d_norm, d_q, B, D, D);
@@ -456,6 +601,7 @@ struct Nemotron3Engine {
                 rb_nem3_attn_nope_gqa_bf16(d_q, kCaches[ai], vCaches[ai], d_ao, pos, B, ATTN_HQ, ATTN_HKV, ATTN_HD);
                 run_linear(lw.o_proj, d_ao, d_delta, B, D, D);
                 rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                if (profile) { rb_nem3_sync(); t_attn += now_ms() - tl0; }
             }
         }
         pos += B;
@@ -464,6 +610,7 @@ struct Nemotron3Engine {
             rb_nem3_sync();
             return 0;
         }
+        double tlm0 = profile ? (rb_nem3_sync(), now_ms()) : 0.0;
         uint8_t* lastH = (uint8_t*)d_H + (size_t)(B - 1) * D * 2;
         if (hasMtp) rb_nem3_memcpy_d2d(d_lastH, lastH, (size_t)D * 2);
         rb_nem3_rmsnorm_bf16(lastH, normFW, d_norm, 1, D, EPS);
@@ -473,6 +620,12 @@ struct Nemotron3Engine {
             rb_nem3_lm_head_bf16_argmax(lmHead.w, d_norm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
         }
         rb_nem3_sync();
+        if (profile) {
+            double t_lm = now_ms() - tlm0;
+            fprintf(stderr, "[profile B=%u] Mamba(40)=%.2f ms | MoE_routed(40)=%.2f ms (L85..87=%.2f ms) | MoE_shared(40)=%.2f ms | Attn(8)=%.2f ms | LMHead=%.2f ms | SUM=%.2f ms\n",
+                    B, t_mamba, t_moe_routed, t_last_moe, t_moe_shared, t_attn, t_lm,
+                    t_mamba + t_moe_routed + t_moe_shared + t_attn + t_lm);
+        }
         int32_t out = 0;
         rb_nem3_memcpy_d2h(&out, d_outIds, sizeof(int32_t));
         return out;
@@ -513,11 +666,7 @@ struct Nemotron3Engine {
                 rb_nem3_router_topk(lw.gate_w, lw.gate_bias, d_norm, d_topk_ids, d_topk_wts,
                                     B, MOE_E, D, MOE_TOPK, MOE_SCALE);
                 run_linear(lw.fc1, d_norm, d_z, B, MOE_L, D);
-                rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
-                                           d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
-                rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
-                                             d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
-                                             B, MOE_TOPK, MOE_L, MOE_I);
+                run_moe_routed(lw, B);
                 run_linear(lw.fc2, d_z_out, d_delta, B, D, MOE_L);
                 run_linear(lw.sh_up, d_norm, d_sh_inter, B, MOE_SH_I, D);
                 rb_nem3_relu2_bf16(d_sh_inter, B * MOE_SH_I);
@@ -733,6 +882,7 @@ int main(int argc, char** argv) {
         engine.reset();
         double pfMs = 0;
         int32_t cur = engine.prefill(promptIds, pfMs);
+        fprintf(stderr, "[nem3] prefill %zu tok in %.1f ms -> first tok=%d\n", promptIds.size(), pfMs, cur);
         double td0 = now_ms();
         int gen = 0;
         uint64_t drafted = 0, accepted = 0;
@@ -748,7 +898,7 @@ int main(int argc, char** argv) {
             if (!emit(cur)) break;
             auto draft = engine.draft_ngram(cur, std::min(3, maxTokens - gen));
             if (draft.empty() || engine.pos + 1 + draft.size() >= engine.ctxCap) {
-                cur = engine.forward_chunk({cur}, true);
+                cur = engine.forward_chunk({cur}, true, gen == 5);
             } else {
                 drafted += draft.size();
                 std::vector<int32_t> seq;

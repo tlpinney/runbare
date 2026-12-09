@@ -10,6 +10,8 @@ extern "C" {
 // Memory & device helpers
 void* rb_nem3_alloc_managed(size_t bytes);
 void* rb_nem3_alloc_device(size_t bytes);
+void* rb_nem3_register_host(void* host_ptr, size_t bytes);
+void  rb_nem3_unregister_host(void* host_ptr);
 void  rb_nem3_free(void* ptr);
 void  rb_nem3_memset(void* ptr, int value, size_t bytes);
 void  rb_nem3_memcpy_h2d(void* dst, const void* src, size_t bytes);
