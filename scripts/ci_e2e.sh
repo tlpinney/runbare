@@ -67,6 +67,15 @@ RESP="$(curl -fsS -X POST "http://127.0.0.1:${OPENAI_PORT}/v1/chat/completions" 
 echo "$RESP"
 echo "$RESP" | grep -q "ok from bare-shim-mock"
 
+echo "=== Audio /v1/audio/transcriptions (generic engine hook) ==="
+printf 'RIFFfakeWAVE' > "$TMP_DIR/fixtures/clip.wav"
+RESP="$(curl -fsS "http://127.0.0.1:${OPENAI_PORT}/v1/audio/transcriptions" \
+  -F model=local/e2e-test:v1 -F file=@"$TMP_DIR/fixtures/clip.wav")"
+echo "$RESP"
+echo "$RESP" | grep -q "ok from bare-shim-mock audio"
+test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${OPENAI_PORT}/v1/audio/transcriptions" \
+  -F file=@"$TMP_DIR/fixtures/clip.wav")" = 400
+
 echo "=== bare ps ==="
 PS_OUT="$("$BIN_DIR/bare" ps)"
 echo "$PS_OUT"

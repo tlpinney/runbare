@@ -74,6 +74,19 @@ async fn main() -> Result<()> {
             }
         }),
     );
+    // Stand-in audio engine for the generic /v1/audio/transcriptions hook.
+    let audio_vm_id = spec.id.clone();
+    let app = app.route(
+        "/v1/audio/transcriptions",
+        post(move |body: axum::body::Bytes| {
+            let vm_id = audio_vm_id.clone();
+            async move {
+                Json(json!({
+                    "text": format!("ok from bare-shim-mock audio vm={vm_id} bytes={}", body.len())
+                }))
+            }
+        }),
+    );
 
     let addr = format!("{}:{}", spec.listen_host, spec.listen_port);
     let listener = TcpListener::bind(&addr).await?;

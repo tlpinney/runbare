@@ -55,6 +55,11 @@ pub fn openai_router(state: ProxyState) -> Router {
         .route("/v1/lease/{id}", delete(scheduler::delete_lease))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic::messages))
+        .route(
+            "/v1/audio/transcriptions",
+            post(crate::audio_proxy::transcriptions)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::audio_proxy::MAX_UPLOAD_BYTES)),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_http_auth,

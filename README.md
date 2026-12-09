@@ -60,6 +60,7 @@ bare chat qwen3-4b "Explain how an OS-less micro-VM boots"
 - **OpenAI API:** `http://127.0.0.1:8080/v1/chat/completions` & `/v1/models` (works with `pi`, Cursor, Open WebUI, etc.)
 - **Anthropic Messages API:** `http://127.0.0.1:8080/v1/messages` (works with Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=runbare claude`)
 - **Prometheus metrics:** `http://127.0.0.1:8080/metrics`
+- **Speech-to-text hook:** `http://127.0.0.1:8080/v1/audio/transcriptions` (OpenAI multipart). `bared` reads only the `model` field and forwards the request unchanged to that model's engine, which serves the transcription API on its endpoint. Audio engines are packaged outside this repo.
 
 ### Observability, Diagnostics & Management
 
