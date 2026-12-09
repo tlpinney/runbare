@@ -1,0 +1,31 @@
+[Unit]
+Description=runbare bare-metal AI micro-VM daemon (bared)
+Documentation=https://github.com/tlpinney/runbare
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bared
+Group=bared
+Environment=PATH=/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-/etc/default/bared
+StateDirectory=runbare
+StateDirectoryMode=0755
+RuntimeDirectory=runbare
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/bared \
+  --data-dir ${BARED_DATA_DIR} \
+  --socket /run/runbare/bared.sock \
+  --openai-listen ${BARED_OPENAI_LISTEN} \
+  --mode ${BARED_MODE} \
+  --idle-timeout ${BARED_IDLE_TIMEOUT} \
+  $BARED_EXTRA_ARGS
+ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do [ -S /run/runbare/bared.sock ] && chmod 0666 /run/runbare/bared.sock && exit 0; sleep 0.2; done'
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

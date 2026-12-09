@@ -1,0 +1,17 @@
+# Configuration for the bared systemd service (/usr/lib/systemd/system/bared.service)
+# After editing, run: sudo systemctl restart bared
+
+# Data directory for CAS blobs, SQLite DB, and VM bundles (owned by bared:bared)
+BARED_DATA_DIR=/var/lib/runbare
+
+# OpenAI-compatible HTTP proxy listen address (use 0.0.0.0:8080 for LAN/Tailscale access)
+BARED_OPENAI_LISTEN=127.0.0.1:8080
+
+# Daemon scheduling mode: desktop (1 loaded model default) or server (multi-model)
+BARED_MODE=desktop
+
+# Scale-to-zero idle timeout in seconds (0 disables auto-sleep)
+BARED_IDLE_TIMEOUT=300
+
+# Extra CLI flags passed directly to bared (e.g. --debug or --max-loaded-models 2)
+BARED_EXTRA_ARGS=

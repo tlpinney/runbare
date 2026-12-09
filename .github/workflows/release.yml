@@ -112,12 +112,23 @@ jobs:
           tar -C dist -czf "dist/runbare-${{ matrix.target }}.tar.gz" "runbare-${{ matrix.target }}"
           (cd dist && shasum -a 256 "runbare-${{ matrix.target }}.tar.gz" > "runbare-${{ matrix.target }}.tar.gz.sha256")
 
+      - name: Package Debian .deb (Linux)
+        if: startsWith(matrix.target, 'linux-')
+        run: |
+          DEB_ARCH="${{ matrix.target }}"
+          DEB_ARCH="${DEB_ARCH#linux-}"
+          chmod +x packaging/deb/build-deb.sh
+          packaging/deb/build-deb.sh "${{ needs.check.outputs.version }}" "$DEB_ARCH" target/release dist
+          (cd dist && shasum -a 256 "runbare_${{ needs.check.outputs.version }}_${DEB_ARCH}.deb" > "runbare_${{ needs.check.outputs.version }}_${DEB_ARCH}.deb.sha256")
+
       - uses: actions/upload-artifact@v4
         with:
           name: runbare-${{ matrix.target }}
           path: |
             dist/runbare-${{ matrix.target }}.tar.gz
             dist/runbare-${{ matrix.target }}.tar.gz.sha256
+            dist/*.deb
+            dist/*.deb.sha256
 
   draft-release:
     name: Draft GitHub Release
@@ -142,13 +153,13 @@ jobs:
         run: |
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release delete-asset "$TAG" SHA256SUMS.sig --repo "$REPO" --yes 2>/dev/null || true
-            gh release upload "$TAG" artifacts/*.tar.gz artifacts/*.sha256 artifacts/SHA256SUMS --repo "$REPO" --clobber
+            gh release upload "$TAG" artifacts/*.tar.gz artifacts/*.deb artifacts/*.sha256 artifacts/SHA256SUMS --repo "$REPO" --clobber
           else
             gh release create "$TAG" \
               --repo "$REPO" \
               --verify-tag \
               --draft \
-              artifacts/*.tar.gz artifacts/*.sha256 artifacts/SHA256SUMS \
+              artifacts/*.tar.gz artifacts/*.deb artifacts/*.sha256 artifacts/SHA256SUMS \
               --title "runbare $TAG" \
               --generate-notes
           fi
