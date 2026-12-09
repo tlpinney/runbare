@@ -206,6 +206,7 @@ async fn main() -> Result<()> {
         .route("/v1/health", get(health))
         .route("/v1/stats", get(stats))
         .route("/v1/traces", get(list_traces))
+        .route("/v1/gpu", get(dashboard::get_gpu))
         .route("/v1/scheduler/status", get(scheduler::get_status))
         .route("/v1/scheduler/heartbeat", post(scheduler::post_heartbeat))
         .route("/v1/lease", post(scheduler::post_lease))

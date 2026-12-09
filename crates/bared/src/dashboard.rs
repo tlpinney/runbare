@@ -86,6 +86,14 @@ pub async fn get_ui() -> impl IntoResponse {
     (StatusCode::OK, Html(DASHBOARD_HTML))
 }
 
+pub async fn get_gpu() -> impl IntoResponse {
+    let gpu = tokio::task::spawn_blocking(sample_gpu_cached)
+        .await
+        .ok()
+        .flatten();
+    Json(gpu)
+}
+
 pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoResponse {
     let vms = state.supervisor.list().await;
     let stats = state.metrics.snapshot(

@@ -88,6 +88,8 @@ const THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
 
 struct App {
     stats: Option<StatsResponse>,
+    scheduler: Option<Value>,
+    gpu: Option<Value>,
     error: Option<String>,
     table_state: TableState,
     bottom_pane: BottomPane,
@@ -120,6 +122,8 @@ impl App {
             .unwrap_or(1);
         Self {
             stats: None,
+            scheduler: None,
+            gpu: None,
             error: None,
             table_state,
             bottom_pane: BottomPane::Chat,
@@ -727,6 +731,12 @@ async fn refresh(sock: &Path, app: &mut App) {
             app.error = Some(format!("{e:#}"));
         }
     }
+    if let Ok(sc) = uds_json::<(), Value>(sock, Method::GET, "/v1/scheduler/status", None).await {
+        app.scheduler = Some(sc);
+    }
+    if let Ok(g) = uds_json::<(), Value>(sock, Method::GET, "/v1/gpu", None).await {
+        app.gpu = if g.is_null() { None } else { Some(g) };
+    }
 }
 
 async fn refresh_models(app: &mut App) {
@@ -783,6 +793,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(3),         // header + RAM gauge
+                    Constraint::Length(3),         // GPU gauge + scheduler strip
                     Constraint::Length(4),         // live tok/s sparkline
                     Constraint::Length(vm_height), // compact micro-VMs table
                     Constraint::Min(9),            // bottom chat pane (history + input)
@@ -791,15 +802,17 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .split(area);
 
             draw_header(f, chunks[0], app);
-            draw_sparkline(f, chunks[1], app);
-            draw_vm_table(f, chunks[2], app);
-            draw_chat(f, chunks[3], app);
-            draw_footer(f, chunks[4], app);
+            draw_gpu_and_scheduler(f, chunks[1], app);
+            draw_sparkline(f, chunks[2], app);
+            draw_vm_table(f, chunks[3], app);
+            draw_chat(f, chunks[4], app);
+            draw_footer(f, chunks[5], app);
         }
         BottomPane::Logs => {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
+                    Constraint::Length(3),
                     Constraint::Length(3),
                     Constraint::Length(5),
                     Constraint::Min(7),
@@ -809,15 +822,17 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .split(area);
 
             draw_header(f, chunks[0], app);
-            draw_sparkline(f, chunks[1], app);
-            draw_vm_table(f, chunks[2], app);
-            draw_logs(f, chunks[3], app);
-            draw_footer(f, chunks[4], app);
+            draw_gpu_and_scheduler(f, chunks[1], app);
+            draw_sparkline(f, chunks[2], app);
+            draw_vm_table(f, chunks[3], app);
+            draw_logs(f, chunks[4], app);
+            draw_footer(f, chunks[5], app);
         }
         BottomPane::Hidden => {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
+                    Constraint::Length(3),
                     Constraint::Length(3),
                     Constraint::Length(5),
                     Constraint::Min(7),
@@ -826,11 +841,149 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .split(area);
 
             draw_header(f, chunks[0], app);
-            draw_sparkline(f, chunks[1], app);
-            draw_vm_table(f, chunks[2], app);
-            draw_footer(f, chunks[3], app);
+            draw_gpu_and_scheduler(f, chunks[1], app);
+            draw_sparkline(f, chunks[2], app);
+            draw_vm_table(f, chunks[3], app);
+            draw_footer(f, chunks[4], app);
         }
     }
+}
+
+fn draw_gpu_and_scheduler(f: &mut Frame, area: Rect, app: &App) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+        .split(area);
+
+    // Left: GPU Gauge
+    let (gpu_ratio, gpu_label, gpu_color) = if let Some(g) = &app.gpu {
+        let name = g["name"].as_str().unwrap_or("GPU");
+        let util = g["utilization_pct"].as_u64().unwrap_or(0);
+        let temp = g["temperature_c"]
+            .as_u64()
+            .map(|t| format!(" · {t}°C"))
+            .unwrap_or_default();
+        let vram = match (g["memory_used_mib"].as_u64(), g["memory_total_mib"].as_u64()) {
+            (Some(u), Some(t)) => format!(" · {:.1}/{:.1}G", u as f64 / 1024.0, t as f64 / 1024.0),
+            _ => String::new(),
+        };
+        let color = if util >= 90 {
+            Color::Yellow
+        } else if util > 0 {
+            Color::Green
+        } else {
+            Color::Cyan
+        };
+        (
+            (util as f64 / 100.0).clamp(0.0, 1.0),
+            format!("{name} · {util}%{temp}{vram}"),
+            color,
+        )
+    } else {
+        (0.0, "No NVIDIA GPU / Unified Metal".to_string(), Color::DarkGray)
+    };
+
+    let gpu_gauge = Gauge::default()
+        .block(
+            Block::default()
+                .title(" GPU ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .gauge_style(Style::default().fg(gpu_color).bg(Color::Black))
+        .ratio(gpu_ratio)
+        .label(gpu_label);
+    f.render_widget(gpu_gauge, cols[0]);
+
+    // Right: Scheduler Mode, Lease, Users, Batch Workers
+    let sched_line = if let Some(sc) = &app.scheduler {
+        let mode = sc["active_mode"].as_str().unwrap_or("idle");
+        let mode_color = match mode {
+            "benchmark" => Color::Yellow,
+            "streaming" => Color::Cyan,
+            "batch" => Color::Magenta,
+            _ => Color::Green,
+        };
+        let mut spans = vec![
+            Span::styled(
+                format!(" {} ", mode.to_ascii_uppercase()),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(mode_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " · s:{} b:{} · idle {}s",
+                    sc["streaming_inflight"].as_u64().unwrap_or(0),
+                    sc["batch_inflight"].as_u64().unwrap_or(0),
+                    sc["streaming_idle_secs"].as_u64().unwrap_or(0),
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ];
+
+        if let Some(l) = sc.get("benchmark_lease").and_then(|v| v.as_object()) {
+            let owner = l.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
+            let reason = l.get("reason").and_then(|v| v.as_str()).unwrap_or("-");
+            let rem = l.get("remaining_secs").and_then(|v| v.as_u64()).unwrap_or(0);
+            spans.push(Span::styled(
+                format!(" · LEASE {owner} ({reason}, {rem}s)"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        if let Some(users) = sc.get("active_users").and_then(|v| v.as_array())
+            && !users.is_empty()
+        {
+            let list: Vec<String> = users
+                .iter()
+                .map(|u| u["user"].as_str().unwrap_or("-").to_string())
+                .collect();
+            spans.push(Span::styled(
+                format!(" · users: {}", list.join(",")),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+
+        if let Some(workers) = sc.get("batch_workers").and_then(|v| v.as_array())
+            && !workers.is_empty()
+        {
+            let list: Vec<String> = workers
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{}[{}]",
+                        w["worker_id"].as_str().unwrap_or("batch"),
+                        w["state"].as_str().unwrap_or("-")
+                    )
+                })
+                .collect();
+            spans.push(Span::styled(
+                format!(" · workers: {}", list.join(",")),
+                Style::default().fg(Color::Magenta),
+            ));
+        }
+
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(
+            "scheduler status unavailable",
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
+
+    let sched_box = Paragraph::new(sched_line).block(
+        Block::default()
+            .title(" Scheduler ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    f.render_widget(sched_box, cols[1]);
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
