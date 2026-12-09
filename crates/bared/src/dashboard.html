@@ -181,21 +181,22 @@
         }
 
         // Host Mem + CPU
-        const tot = st.host.total_mem_bytes || 1;
-        const pct = Math.min(100, (st.host.used_mem_bytes / tot) * 100);
-        document.getElementById('mem-val').textContent = `${fmtGiB(st.host.used_mem_bytes)}`;
+        const tot = st.host.totalMemBytes || 1;
+        const used = st.host.usedMemBytes || 0;
+        const pct = Math.min(100, (used / tot) * 100);
+        document.getElementById('mem-val').textContent = `${fmtGiB(used)}`;
         document.getElementById('mem-pct').textContent = `${pct.toFixed(0)}% of ${fmtGiB(tot)}`;
         document.getElementById('mem-bar').style.width = `${pct.toFixed(1)}%`;
         document.getElementById('mem-bar').style.background = pct > 85 ? 'var(--red)' : 'var(--accent)';
-        document.getElementById('cpu-sub').textContent = `CPU load 1m: ${st.host.load_avg_1m.toFixed(2)} (${st.host.cpu_count} cores)`;
+        document.getElementById('cpu-sub').textContent = `CPU load 1m: ${(st.host.loadAvg1m ?? 0).toFixed(2)} (${st.host.cpuCount ?? 0} cores)`;
 
         // Throughput & Totals
-        document.getElementById('tok-s').textContent = `${st.aggregate_tok_s.toFixed(1)} tok/s`;
-        document.getElementById('streams-sub').textContent = `${st.active_streams} active streams`;
-        renderSparkline(st.tok_s_history);
-        document.getElementById('tok-total').textContent = `${st.total_tokens.toLocaleString()} tok`;
-        document.getElementById('req-total').textContent = `${st.total_requests.toLocaleString()} requests served`;
-        document.getElementById('uptime-sub').textContent = `up ${fmtUptime(st.uptime_secs)}`;
+        document.getElementById('tok-s').textContent = `${(st.aggregateTokS ?? 0).toFixed(1)} tok/s`;
+        document.getElementById('streams-sub').textContent = `${st.activeStreams ?? 0} active streams`;
+        renderSparkline(st.tokSHistory);
+        document.getElementById('tok-total').textContent = `${(st.totalTokens ?? 0).toLocaleString()} tok`;
+        document.getElementById('req-total').textContent = `${(st.totalRequests ?? 0).toLocaleString()} requests served`;
+        document.getElementById('uptime-sub').textContent = `up ${fmtUptime(st.uptimeSecs ?? 0)}`;
         document.getElementById('lease-sub').textContent = sc.benchmark_lease
           ? `Lease: ${sc.benchmark_lease.owner} (${sc.benchmark_lease.reason}, ${sc.benchmark_lease.remaining_secs}s)`
           : 'No active exclusive lease';
@@ -204,12 +205,12 @@
         document.getElementById('vm-count').textContent = `${st.vms.length}`;
         document.getElementById('vm-rows').innerHTML = st.vms.length
           ? st.vms.map(v => `<tr>
-              <td class="mono">${esc(v.image_ref)}</td>
-              <td><span class="tag mono">${esc(v.status)}</span></td>
-              <td class="mono">${fmtGiB(v.rss_bytes)}</td>
-              <td class="mono">${v.cpu_percent.toFixed(0)}%</td>
-              <td class="mono">${(v.last_tok_s ?? 0).toFixed(1)}</td>
-              <td class="mono">${v.total_tokens.toLocaleString()}</td>
+              <td class="mono">${esc(v.vm?.imageRef ?? v.image_ref ?? '-')}</td>
+              <td><span class="tag mono">${esc(v.vm?.status ?? v.status ?? '-')}</span></td>
+              <td class="mono">${fmtGiB(v.rssBytes ?? 0)}</td>
+              <td class="mono">${(v.cpuPercent ?? 0).toFixed(0)}%</td>
+              <td class="mono">${(v.lastTokS ?? 0).toFixed(1)}</td>
+              <td class="mono">${(v.totalTokens ?? 0).toLocaleString()}</td>
             </tr>`).join('')
           : '<tr><td colspan="6" class="muted">No loaded VMs (scale-to-zero)</td></tr>';
 
@@ -236,10 +237,10 @@
           ? traces.map(t => `<tr>
               <td class="mono muted">#${t.id}</td>
               <td class="mono">${esc(t.model)}</td>
-              <td class="mono">${t.ttft_ms != null ? t.ttft_ms.toFixed(0)+' ms' : '—'}</td>
-              <td class="mono">${t.decode_tok_s != null ? t.decode_tok_s.toFixed(1)+' tok/s' : '—'}</td>
-              <td class="mono">${t.completion_tokens}</td>
-              <td class="mono">${t.cold_boot_ms > 1 ? t.cold_boot_ms.toFixed(0)+' ms' : 'warm'}</td>
+              <td class="mono">${t.ttftMs != null ? t.ttftMs.toFixed(0)+' ms' : '—'}</td>
+              <td class="mono">${t.decodeTokS != null ? t.decodeTokS.toFixed(1)+' tok/s' : '—'}</td>
+              <td class="mono">${t.completionTokens ?? 0}</td>
+              <td class="mono">${(t.coldBootMs ?? 0) > 1 ? t.coldBootMs.toFixed(0)+' ms' : 'warm'}</td>
             </tr>`).join('')
           : '<tr><td colspan="6" class="muted">No requests yet</td></tr>';
       } catch (err) {
