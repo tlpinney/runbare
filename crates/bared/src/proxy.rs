@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::anthropic;
+use crate::dashboard;
 use crate::metrics::{MetricsRegistry, render_prometheus};
 use crate::scheduler::{self, Scheduler, SchedulerPermit, WorkloadMode};
 use crate::supervisor::ShimSupervisor;
@@ -47,6 +48,7 @@ impl axum::extract::FromRef<ProxyState> for Scheduler {
 pub fn openai_router(state: ProxyState) -> Router {
     let v1_routes = Router::new()
         .route("/v1/models", get(list_models))
+        .route("/v1/dashboard", get(dashboard::get_dashboard_data))
         .route("/v1/scheduler/status", get(scheduler::get_status))
         .route("/v1/scheduler/heartbeat", post(scheduler::post_heartbeat))
         .route("/v1/lease", post(scheduler::post_lease))
@@ -59,6 +61,7 @@ pub fn openai_router(state: ProxyState) -> Router {
         ));
 
     Router::new()
+        .route("/ui", get(dashboard::get_ui))
         .route("/metrics", get(prometheus_metrics))
         .merge(v1_routes)
         .with_state(state)

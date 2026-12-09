@@ -1,4 +1,5 @@
 mod anthropic;
+mod dashboard;
 mod engine_ipc;
 mod metrics;
 mod proxy;

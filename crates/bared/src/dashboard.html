@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>runbare — Observability</title>
+  <style>
+    :root {
+      --bg: #0b0f17; --card: #121926; --border: #223047; --fg: #e6edf7; --muted: #8fa3bf;
+      --accent: #38bdf8; --purple: #a78bfa; --amber: #f59e0b; --green: #34d399; --red: #f87171;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc; --card: #ffffff; --border: #e2e8f0; --fg: #0f172a; --muted: #64748b;
+        --accent: #0284c7; --purple: #7c3aed; --amber: #d97706; --green: #059669; --red: #dc2626;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    .wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
+    .pill { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; text-transform: uppercase; letter-spacing: 0.04em; border: 1px solid var(--border); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+    .card-title { font-size: 12px; font-weight: 600; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+    .big { font-size: 24px; font-weight: 700; }
+    .bar { width: 100%; height: 8px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; }
+    .bar > div { height: 100%; transition: width 260ms ease; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .auth-box { display: none; gap: 8px; align-items: center; padding: 12px; border-radius: 10px; border: 1px solid var(--amber); background: var(--card); }
+    .auth-box input { flex: 1; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); font-size: 12px; }
+    .auth-box button { padding: 7px 12px; border-radius: 6px; border: 0; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; font-size: 12px; }
+    .tag { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 11px; background: var(--bg); border: 1px solid var(--border); }
+    svg.spark { width: 100%; height: 54px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <span>runbare</span>
+        <span id="mode-pill" class="pill mono">IDLE</span>
+        <span id="meta-ver" class="muted mono"></span>
+      </div>
+      <div class="muted mono" id="meta-right">Connecting...</div>
+    </header>
+
+    <div id="auth-box" class="auth-box">
+      <span class="muted">API key required:</span>
+      <input id="api-key-input" type="password" placeholder="sk-rb-..." />
+      <button id="api-key-save">Connect</button>
+    </div>
+
+    <!-- Top 4 KPI Cards -->
+    <div class="grid-4">
+      <div class="card">
+        <div class="card-title"><span>GPU</span><span id="gpu-temp" class="mono">—</span></div>
+        <div id="gpu-util" class="big mono">—</div>
+        <div class="bar"><div id="gpu-bar" style="width:0%;background:var(--green)"></div></div>
+        <div id="gpu-sub" class="muted mono">No NVIDIA GPU detected</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Memory (Host / Unified)</span><span id="mem-pct" class="mono">—</span></div>
+        <div id="mem-val" class="big mono">—</div>
+        <div class="bar"><div id="mem-bar" style="width:0%;background:var(--accent)"></div></div>
+        <div id="cpu-sub" class="muted mono">CPU load: —</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Live Throughput</span><span id="streams-sub" class="mono">0 streams</span></div>
+        <div id="tok-s" class="big mono">0.0 tok/s</div>
+        <svg id="spark" class="spark" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Totals</span><span id="uptime-sub" class="mono">up 0s</span></div>
+        <div id="tok-total" class="big mono">0 tok</div>
+        <div id="req-total" class="muted mono">0 requests served</div>
+        <div id="lease-sub" class="muted mono">No active lease</div>
+      </div>
+    </div>
+
+    <!-- Scheduler + Active VMs -->
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>Loaded VMs</span><span id="vm-count" class="mono">0</span></div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>Model</th><th>Status</th><th>RSS</th><th>CPU</th><th>tok/s</th><th>Tokens</th></tr></thead>
+            <tbody id="vm-rows"><tr><td colspan="6" class="muted">No loaded VMs (scale-to-zero)</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Scheduler &amp; Workers</span><span id="sched-idle" class="mono">idle 0s</span></div>
+        <div id="sched-users" class="muted mono">Active users: none</div>
+        <div id="sched-workers" class="muted mono">Batch workers: none</div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>Time</th><th>Event</th><th>User</th><th>Detail</th></tr></thead>
+            <tbody id="event-rows"><tr><td colspan="4" class="muted">No scheduler events yet</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Recent Requests -->
+    <div class="card">
+      <div class="card-title"><span>Recent Requests</span><span class="muted mono"><a href="/metrics" style="color:var(--accent);text-decoration:none">/metrics (Prometheus)</a></span></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>#</th><th>Model</th><th>TTFT</th><th>Decode</th><th>Tokens</th><th>Cold Boot</th></tr></thead>
+          <tbody id="trace-rows"><tr><td colspan="6" class="muted">No requests yet</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const fmtGiB = b => `${(b / (1024 ** 3)).toFixed(1)} GiB`;
+    const fmtUptime = s => s >= 3600 ? `${Math.floor(s/3600)}h ${Math.floor((s%3600)/60)}m` : s >= 60 ? `${Math.floor(s/60)}m ${s%60}s` : `${s}s`;
+    const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+    const modeColors = { idle: 'var(--muted)', batch: 'var(--purple)', streaming: 'var(--accent)', benchmark: 'var(--amber)' };
+
+    function renderSparkline(hist) {
+      const svg = document.getElementById('spark');
+      if (!hist || !hist.length) { svg.innerHTML = ''; return; }
+      const max = Math.max(10, ...hist);
+      const pts = hist.map((v, i) => {
+        const x = (i / Math.max(1, hist.length - 1)) * 240;
+        const y = 50 - (v / max) * 44;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      svg.innerHTML = `<polyline fill="none" stroke="var(--accent)" stroke-width="2" points="${pts}" />`;
+    }
+
+    async function poll() {
+      const headers = {};
+      const key = sessionStorage.getItem('runbare_api_key');
+      if (key) headers['Authorization'] = `Bearer ${key}`;
+
+      try {
+        const res = await fetch('/v1/dashboard', { headers });
+        if (res.status === 401) {
+          document.getElementById('auth-box').style.display = 'flex';
+          document.getElementById('meta-right').textContent = 'Auth required (401)';
+          return;
+        }
+        document.getElementById('auth-box').style.display = 'none';
+        const d = await res.json();
+        const st = d.stats, sc = d.scheduler, gpu = d.gpu;
+
+        document.getElementById('meta-ver').textContent = `v${st.version} · ${st.platform}`;
+        document.getElementById('meta-right').textContent = `Updated ${new Date().toLocaleTimeString()}`;
+
+        const pill = document.getElementById('mode-pill');
+        pill.textContent = sc.active_mode;
+        pill.style.color = modeColors[sc.active_mode] || 'var(--fg)';
+        pill.style.borderColor = modeColors[sc.active_mode] || 'var(--border)';
+
+        // GPU
+        if (gpu) {
+          const u = gpu.utilization_pct ?? 0;
+          document.getElementById('gpu-util').textContent = `${u}%`;
+          document.getElementById('gpu-temp').textContent = gpu.temperature_c != null ? `${gpu.temperature_c}°C` : '—';
+          document.getElementById('gpu-bar').style.width = `${Math.min(100, u)}%`;
+          document.getElementById('gpu-bar').style.background = u > 85 ? 'var(--amber)' : 'var(--green)';
+          const memTxt = gpu.memory_used_mib != null && gpu.memory_total_mib != null
+            ? ` · ${(gpu.memory_used_mib/1024).toFixed(1)}/${(gpu.memory_total_mib/1024).toFixed(1)} GiB VRAM`
+            : ' · Unified Memory';
+          document.getElementById('gpu-sub').textContent = `${gpu.name}${memTxt}`;
+        }
+
+        // Host Mem + CPU
+        const tot = st.host.total_mem_bytes || 1;
+        const pct = Math.min(100, (st.host.used_mem_bytes / tot) * 100);
+        document.getElementById('mem-val').textContent = `${fmtGiB(st.host.used_mem_bytes)}`;
+        document.getElementById('mem-pct').textContent = `${pct.toFixed(0)}% of ${fmtGiB(tot)}`;
+        document.getElementById('mem-bar').style.width = `${pct.toFixed(1)}%`;
+        document.getElementById('mem-bar').style.background = pct > 85 ? 'var(--red)' : 'var(--accent)';
+        document.getElementById('cpu-sub').textContent = `CPU load 1m: ${st.host.load_avg_1m.toFixed(2)} (${st.host.cpu_count} cores)`;
+
+        // Throughput & Totals
+        document.getElementById('tok-s').textContent = `${st.aggregate_tok_s.toFixed(1)} tok/s`;
+        document.getElementById('streams-sub').textContent = `${st.active_streams} active streams`;
+        renderSparkline(st.tok_s_history);
+        document.getElementById('tok-total').textContent = `${st.total_tokens.toLocaleString()} tok`;
+        document.getElementById('req-total').textContent = `${st.total_requests.toLocaleString()} requests served`;
+        document.getElementById('uptime-sub').textContent = `up ${fmtUptime(st.uptime_secs)}`;
+        document.getElementById('lease-sub').textContent = sc.benchmark_lease
+          ? `Lease: ${sc.benchmark_lease.owner} (${sc.benchmark_lease.reason}, ${sc.benchmark_lease.remaining_secs}s)`
+          : 'No active exclusive lease';
+
+        // VMs
+        document.getElementById('vm-count').textContent = `${st.vms.length}`;
+        document.getElementById('vm-rows').innerHTML = st.vms.length
+          ? st.vms.map(v => `<tr>
+              <td class="mono">${esc(v.image_ref)}</td>
+              <td><span class="tag mono">${esc(v.status)}</span></td>
+              <td class="mono">${fmtGiB(v.rss_bytes)}</td>
+              <td class="mono">${v.cpu_percent.toFixed(0)}%</td>
+              <td class="mono">${(v.last_tok_s ?? 0).toFixed(1)}</td>
+              <td class="mono">${v.total_tokens.toLocaleString()}</td>
+            </tr>`).join('')
+          : '<tr><td colspan="6" class="muted">No loaded VMs (scale-to-zero)</td></tr>';
+
+        // Scheduler
+        document.getElementById('sched-idle').textContent = `chat idle ${sc.streaming_idle_secs}s`;
+        document.getElementById('sched-users').textContent = sc.active_users?.length
+          ? 'Active users: ' + sc.active_users.map(u => `${u.user} (s:${u.streaming_inflight} b:${u.batch_inflight})`).join(', ')
+          : 'Active users: none';
+        document.getElementById('sched-workers').textContent = sc.batch_workers?.length
+          ? 'Batch workers: ' + sc.batch_workers.map(w => `${w.worker_id} [${w.state}]`).join(', ')
+          : 'Batch workers: none';
+        document.getElementById('event-rows').innerHTML = sc.recent_events?.length
+          ? sc.recent_events.slice(0, 6).map(e => `<tr>
+              <td class="mono muted">${esc(e.timestamp.slice(11, 19))}</td>
+              <td class="mono">${esc(e.kind)}</td>
+              <td class="mono">${esc(e.user)}</td>
+              <td class="muted">${esc(e.detail)}</td>
+            </tr>`).join('')
+          : '<tr><td colspan="4" class="muted">No scheduler events yet</td></tr>';
+
+        // Traces
+        const traces = (d.traces || []).slice().reverse();
+        document.getElementById('trace-rows').innerHTML = traces.length
+          ? traces.map(t => `<tr>
+              <td class="mono muted">#${t.id}</td>
+              <td class="mono">${esc(t.model)}</td>
+              <td class="mono">${t.ttft_ms != null ? t.ttft_ms.toFixed(0)+' ms' : '—'}</td>
+              <td class="mono">${t.decode_tok_s != null ? t.decode_tok_s.toFixed(1)+' tok/s' : '—'}</td>
+              <td class="mono">${t.completion_tokens}</td>
+              <td class="mono">${t.cold_boot_ms > 1 ? t.cold_boot_ms.toFixed(0)+' ms' : 'warm'}</td>
+            </tr>`).join('')
+          : '<tr><td colspan="6" class="muted">No requests yet</td></tr>';
+      } catch (err) {
+        document.getElementById('meta-right').textContent = `Disconnected: ${err.message}`;
+      }
+    }
+
+    document.getElementById('api-key-save').addEventListener('click', () => {
+      const v = document.getElementById('api-key-input').value.trim();
+      if (v) { sessionStorage.setItem('runbare_api_key', v); poll(); }
+    });
+    poll();
+    setInterval(poll, 2000);
+  </script>
+</body>
+</html>
