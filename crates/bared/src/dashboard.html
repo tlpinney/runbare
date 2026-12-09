@@ -67,7 +67,7 @@
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Memory (Host / Unified)</span><span id="mem-pct" class="mono">—</span></div>
+        <div class="card-title"><span>Memory</span><span id="mem-pct" class="mono">—</span></div>
         <div id="mem-val" class="big mono">—</div>
         <div class="bar"><div id="mem-bar" style="width:0%;background:var(--accent)"></div></div>
         <div id="cpu-sub" class="muted mono">CPU load: —</div>
@@ -159,7 +159,10 @@
         const d = await res.json();
         const st = d.stats, sc = d.scheduler, gpu = d.gpu;
 
-        document.getElementById('meta-ver').textContent = `v${st.version} · ${st.platform}`;
+        const plat = typeof st.platform === 'string'
+          ? st.platform
+          : [st.platform?.os, st.platform?.architecture, st.platform?.variant].filter(Boolean).join('/');
+        document.getElementById('meta-ver').textContent = `v${st.version} · ${plat}`;
         document.getElementById('meta-right').textContent = `Updated ${new Date().toLocaleTimeString()}`;
 
         const pill = document.getElementById('mode-pill');
