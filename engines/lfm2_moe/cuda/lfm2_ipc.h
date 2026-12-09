@@ -123,7 +123,7 @@ static inline int extract_json_int(const std::string& json, const char* key, int
 }
 
 template <typename EngineT, typename TokenizerT>
-int run_unix_ipc(EngineT& engine, TokenizerT& tok, const std::string& sockPath) {
+int run_unix_ipc(EngineT& engine, TokenizerT& tok, const std::string& sockPath, const char* bosPrefix = "<|startoftext|>") {
     signal(SIGPIPE, SIG_IGN);
     unlink(sockPath.c_str());
 
@@ -163,8 +163,8 @@ int run_unix_ipc(EngineT& engine, TokenizerT& tok, const std::string& sockPath) 
         if (maxTokens < 1) maxTokens = 1;
         if (maxTokens > (int)engine.ctxCap) maxTokens = (int)engine.ctxCap;
 
-        if (prompt.rfind("<|startoftext|>", 0) != 0) {
-            prompt = "<|startoftext|>" + prompt;
+        if (bosPrefix && bosPrefix[0] && prompt.rfind(bosPrefix, 0) != 0) {
+            prompt = std::string(bosPrefix) + prompt;
         }
 
         auto nowMs = []() {

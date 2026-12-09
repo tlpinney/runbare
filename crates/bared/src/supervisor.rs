@@ -152,6 +152,7 @@ impl ShimSupervisor {
                 n.contains("runbare-qwen4")
                     || n.contains("runbare-lfm2")
                     || n.contains("runbare-lfm3")
+                    || n.contains("runbare-nemotron3")
             });
         let endpoint = if shim_is_unix {
             format!("unix://{}", spec.unix_socket.as_ref().unwrap().display())
@@ -279,6 +280,7 @@ impl ShimSupervisor {
             "qwen4_moe" => Some("bare-shim-qwen4"),
             "lfm2_moe" => Some("runbare-lfm2-moe-cuda"),
             "lfm3" => Some("runbare-lfm3"),
+            "nemotron3" => Some("runbare-nemotron3-cuda"),
             _ => None,
         };
         if let Some(arch_shim) = arch_shim {
@@ -401,7 +403,7 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         }
         cmd.arg("--draft-k")
             .arg(if spec.config.use_spec { "2" } else { "0" });
-    } else if fname.contains("runbare-lfm2") {
+    } else if fname.contains("runbare-lfm2") || fname.contains("runbare-nemotron3") {
         if let Some(sock) = &spec.unix_socket {
             cmd.arg("--unix-sock").arg(sock);
         }
