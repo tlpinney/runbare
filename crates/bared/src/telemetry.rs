@@ -289,9 +289,37 @@ impl TelemetryStore {
 
     /// Roll rows older than `hot_days` out of hot SQLite into date-partitioned
     /// cold archive files under `<data_dir>/archive/<table>/<YYYY-MM-DD>.(parquet|jsonl)`.
-    /// Uses `duckdb` for Zstd-compressed Parquet when available, falling back to JSONL.
-    /// Hot rows are only deleted after the archive file is verified on disk (> 0 bytes).
+    /// Prefers the standalone `bare-archive` native Parquet binary when present,
+    /// then `duckdb`, then `.jsonl`. Hot rows are only deleted after the archive
+    /// file is verified on disk (> 0 bytes).
     pub fn archive_older_than(&self, hot_days: u64) -> Result<ArchiveReport> {
+        if let Some(bin) = find_bare_archive_bin() {
+            // Flush WAL before external archiver reads telemetry.db
+            {
+                let g = self.conn.lock().unwrap();
+                let _ = g.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+            let data_dir = self
+                .db_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            let out = Command::new(&bin)
+                .args([
+                    "--data-dir",
+                    &data_dir.display().to_string(),
+                    "--hot-days",
+                    &hot_days.to_string(),
+                    "--json",
+                ])
+                .output()
+                .with_context(|| format!("running {}", bin.display()))?;
+            if out.status.success() {
+                let rep: ArchiveReport = serde_json::from_slice(&out.stdout)
+                    .context("parsing bare-archive JSON output")?;
+                return Ok(rep);
+            }
+        }
+
         let cutoff_ms = Utc::now().timestamp_millis() - (hot_days as i64 * 86_400_000);
         let has_duckdb = Command::new("duckdb")
             .arg("--version")
@@ -433,6 +461,26 @@ impl TelemetryStore {
         }
         Ok(out)
     }
+}
+
+fn find_bare_archive_bin() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("bare-archive");
+        if sibling.exists() {
+            return Some(sibling);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("bare-archive");
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn dir_stats(dir: &Path) -> (usize, u64) {

@@ -83,13 +83,13 @@ jobs:
         include:
           - target: darwin-arm64
             os: macos-15
-            bins: "bare bared"
+            bins: "bare bared bare-archive"
           - target: linux-amd64
             os: ubuntu-24.04
-            bins: "bare bared bare-shim-kvm"
+            bins: "bare bared bare-shim-kvm bare-archive"
           - target: linux-arm64
             os: ubuntu-24.04-arm
-            bins: "bare bared bare-shim-kvm"
+            bins: "bare bared bare-shim-kvm bare-archive"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

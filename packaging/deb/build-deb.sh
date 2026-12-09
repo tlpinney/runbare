@@ -35,11 +35,11 @@ mkdir -p \
   "$OUT_DIR"
 
 # Install binaries
-for bin in bare bared bare-shim-kvm; do
+for bin in bare bared bare-shim-kvm bare-archive; do
   if [ -f "${BIN_DIR}/${bin}" ]; then
     install -m 0755 "${BIN_DIR}/${bin}" "${STAGE}/usr/bin/${bin}"
     strip "${STAGE}/usr/bin/${bin}" 2>/dev/null || true
-  elif [ "$bin" != "bare-shim-kvm" ]; then
+  elif [ "$bin" = "bare" ] || [ "$bin" = "bared" ]; then
     echo "error: required binary ${BIN_DIR}/${bin} not found" >&2
     exit 1
   fi

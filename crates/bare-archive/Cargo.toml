@@ -1,0 +1,26 @@
+[package]
+name = "bare-archive"
+description = "Standalone native-Rust SQLite-to-Parquet (Zstd) telemetry archiver for runbare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "bare-archive"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arrow-array = { version = "54", default-features = false }
+arrow-schema = { version = "54", default-features = false }
+chrono.workspace = true
+clap.workspace = true
+parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
