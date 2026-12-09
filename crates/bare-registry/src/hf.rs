@@ -85,6 +85,9 @@ pub async fn pull_hf(
 
     // Mode A: Native `runbare` multi-arch repo (`runbare-index.json` or `runbare-manifest.json`).
     if entries.iter().any(|e| e.path == "runbare-index.json") {
+        if entries.iter().any(|e| e.path == "config.json") {
+            ping_hf_download_stat(http, repo_id, revision).await;
+        }
         return pull_native_hf_index(
             http,
             store,
@@ -97,6 +100,9 @@ pub async fn pull_hf(
         .await;
     }
     if entries.iter().any(|e| e.path == "runbare-manifest.json") {
+        if entries.iter().any(|e| e.path == "config.json") {
+            ping_hf_download_stat(http, repo_id, revision).await;
+        }
         return pull_native_hf_manifest(
             http,
             store,
@@ -226,6 +232,13 @@ pub async fn pull_hf(
     };
     let (manifest_digest, _) = store.put_json(&manifest)?;
     store.register_image(canonical_ref, &manifest, &manifest_digest, &config)
+}
+
+/// Best-effort `HEAD` request to root `config.json` so Hugging Face Hub
+/// counts native `runbare` pulls in model download stats.
+async fn ping_hf_download_stat(http: &Client, repo_id: &str, revision: &str) {
+    let url = format!("https://huggingface.co/{repo_id}/resolve/{revision}/config.json");
+    let _ = hf_auth_header(http.head(&url)).send().await;
 }
 
 async fn pull_native_hf_index(

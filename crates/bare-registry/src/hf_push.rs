@@ -69,9 +69,13 @@ pub async fn push_hf(
     } else {
         Vec::new()
     };
+    let mut primary_cfg: Option<bare_spec::VmConfig> = None;
 
     for src_ref in sources {
         let (_rec, mut manifest, config) = store.load_manifest_and_config(src_ref)?;
+        if primary_cfg.is_none() {
+            primary_cfg = Some(config.clone());
+        }
         let plat_slug = format!("{}-{}", config.platform.os, config.platform.architecture);
 
         // Config JSON file
@@ -140,6 +144,25 @@ pub async fn push_hf(
     let index_bytes = serde_json::to_vec_pretty(&index)?;
     let index_digest = sha256_prefixed(&index_bytes);
     json_files.push(("runbare-index.json".into(), index_bytes));
+
+    // Root `config.json` enables Hugging Face Hub download stats tracking
+    // (https://huggingface.co/docs/hub/models-download-stats).
+    if let Some(cfg) = primary_cfg {
+        let platforms: Vec<String> = index
+            .manifests
+            .iter()
+            .filter_map(|m| m.platform.as_ref().map(|p| p.to_string()))
+            .collect();
+        let hf_cfg = json!({
+            "model_type": cfg.model_arch,
+            "architectures": [cfg.model_arch],
+            "runbare_format": "runbare-index/v2",
+            "quantization": cfg.quant,
+            "max_position_embeddings": cfg.ctx_len,
+            "platforms": platforms,
+        });
+        json_files.push(("config.json".into(), serde_json::to_vec_pretty(&hf_cfg)?));
+    }
 
     // Attach custom or auto-generated Hugging Face Model Card (`README.md`)
     let readme_md = match readme_override {
