@@ -192,6 +192,41 @@ pub async fn get_gpu() -> impl IntoResponse {
     Json(gpu)
 }
 
+fn sample_host_uptime_secs() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+        let secs_f: f64 = raw.split_whitespace().next()?.parse().ok()?;
+        Some(secs_f.max(0.0) as u64)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.boottime"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let idx = s.find("sec = ")?;
+        let digits: String = s[idx + 6..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let boot_sec: u64 = digits.parse().ok()?;
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        Some(now_sec.saturating_sub(boot_sec))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoResponse {
     let vms = state.supervisor.list().await;
     let managed_pids: std::collections::HashSet<u32> =
@@ -204,10 +239,11 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
     );
     let scheduler = state.scheduler.status();
     let traces = state.metrics.traces(None, 15);
-    let mut gpu = tokio::task::spawn_blocking(sample_gpu_cached)
-        .await
-        .ok()
-        .flatten();
+    let (mut gpu, host_uptime_secs) = tokio::task::spawn_blocking(|| {
+        (sample_gpu_cached(), sample_host_uptime_secs())
+    })
+    .await
+    .unwrap_or((None, None));
     if let Some(ref mut g) = gpu {
         for p in &mut g.processes {
             p.managed = managed_pids.contains(&p.pid);
@@ -218,6 +254,7 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
         "stats": stats,
         "scheduler": scheduler,
         "gpu": gpu,
+        "host_uptime_secs": host_uptime_secs,
         "traces": traces,
     }))
 }
