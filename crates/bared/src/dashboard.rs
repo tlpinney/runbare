@@ -16,6 +16,7 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 #[derive(Debug, Clone, Serialize)]
 pub struct GpuProcess {
     pub pid: u32,
+    pub user: Option<String>,
     pub name: String,
     pub memory_mib: Option<u64>,
     pub managed: bool,
@@ -93,10 +94,23 @@ fn parse_nvidia_proc_line(line: &str) -> Option<GpuProcess> {
     let memory_mib = parse_u64_opt(parts[2]);
     Some(GpuProcess {
         pid,
+        user: None,
         name,
         memory_mib,
         managed: false,
     })
+}
+
+fn lookup_pid_user(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "user=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let u = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if u.is_empty() { None } else { Some(u) }
 }
 
 fn query_nvidia_processes() -> Vec<GpuProcess> {
@@ -113,7 +127,14 @@ fn query_nvidia_processes() -> Vec<GpuProcess> {
         return Vec::new();
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().filter_map(parse_nvidia_proc_line).collect()
+    stdout
+        .lines()
+        .filter_map(parse_nvidia_proc_line)
+        .map(|mut p| {
+            p.user = lookup_pid_user(p.pid);
+            p
+        })
+        .collect()
 }
 
 fn query_nvidia_smi() -> Option<GpuStats> {

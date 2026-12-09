@@ -141,8 +141,8 @@
       <div class="card-title"><span>GPU Processes (runbare &amp; External)</span><span id="gpu-proc-count" class="mono">0</span></div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>PID</th><th>Source</th><th>Process</th><th>GPU Mem</th></tr></thead>
-          <tbody id="gpu-proc-rows"><tr><td colspan="4" class="muted">No active GPU compute processes reported</td></tr></tbody>
+          <thead><tr><th>PID</th><th>User</th><th>Source</th><th>Process</th><th>GPU Mem</th></tr></thead>
+          <tbody id="gpu-proc-rows"><tr><td colspan="5" class="muted">No active GPU compute processes reported</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -324,12 +324,13 @@
               const mem = p.memory_mib != null ? `${(p.memory_mib / 1024).toFixed(1)} GiB` : '—';
               return `<tr>
                 <td class="mono muted">${p.pid}</td>
+                <td class="mono">${esc(p.user ?? '—')}</td>
                 <td>${badge}</td>
                 <td class="mono">${esc(p.name)}</td>
                 <td class="mono">${mem}</td>
               </tr>`;
             }).join('')
-          : '<tr><td colspan="4" class="muted">No active GPU compute processes reported</td></tr>';
+          : '<tr><td colspan="5" class="muted">No active GPU compute processes reported</td></tr>';
 
         // Traces
         const traces = (d.traces || []).slice().reverse();
