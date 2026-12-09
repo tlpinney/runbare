@@ -211,7 +211,7 @@ pub async fn push_hf(
                     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
                     let total_parts = part_urls.len();
-                    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+                    let sem = Arc::new(tokio::sync::Semaphore::new(2));
                     let done_count = Arc::new(AtomicUsize::new(0));
                     let mut join_set = tokio::task::JoinSet::new();
 
@@ -236,7 +236,7 @@ pub async fn push_hf(
                                 match http
                                     .put(&part_url)
                                     .header("Content-Length", part_len)
-                                    .timeout(std::time::Duration::from_secs(180))
+                                    .timeout(std::time::Duration::from_secs(600))
                                     .body(buf.clone())
                                     .send()
                                     .await
