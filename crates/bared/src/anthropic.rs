@@ -35,11 +35,29 @@ pub async fn messages(
         );
     }
 
+    let auth = match state.scheduler.authenticate(&headers) {
+        Ok(id) => id,
+        Err(msg) => {
+            return anthropic_error(StatusCode::UNAUTHORIZED, "authentication_error", &msg);
+        }
+    };
+    let resolved_model = resolve_model_for_proxy(&state, &requested_model, true).await;
+    if !auth.can_access_model(&resolved_model) && !auth.can_access_model(&requested_model) {
+        return anthropic_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            &format!(
+                "user '{}' is not permitted to access model '{}'",
+                auth.user, resolved_model
+            ),
+        );
+    }
+
     let req_mode = crate::scheduler::WorkloadMode::parse_header(
         &headers,
         crate::scheduler::WorkloadMode::Streaming,
     );
-    let (req_user, _) = state.scheduler.resolve_user(&headers);
+    let req_user = auth.user;
     let lease_hdr = headers
         .get("x-runbare-lease")
         .and_then(|v| v.to_str().ok())
@@ -64,7 +82,6 @@ pub async fn messages(
         }
     };
 
-    let resolved_model = resolve_model_for_proxy(&state, &requested_model, true).await;
     let started = Instant::now();
 
     let vm = match ensure_vm_running(&state, &resolved_model).await {

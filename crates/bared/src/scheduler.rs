@@ -145,10 +145,75 @@ struct WorkerEntry {
     last_seen: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct AuthIdentity {
+    pub user: String,
+    pub is_admin: bool,
+    pub allowed_models: Vec<String>,
+}
+
+impl AuthIdentity {
+    pub fn can_access_model(&self, model: &str) -> bool {
+        if self.is_admin || self.allowed_models.is_empty() {
+            return true;
+        }
+        let m = model.trim().to_ascii_lowercase();
+        let without_scheme = m.split_once("://").map(|(_, rest)| rest).unwrap_or(&m);
+        let m_base = without_scheme.split(':').next().unwrap_or(without_scheme);
+        let m_short = m_base.rsplit('/').next().unwrap_or(m_base);
+        self.allowed_models.iter().any(|pat| {
+            let p = pat.trim().to_ascii_lowercase();
+            wildcard_match(&p, &m) || wildcard_match(&p, m_base) || wildcard_match(&p, m_short)
+        })
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        if !prefix.contains('*') {
+            return text.starts_with(prefix);
+        }
+    }
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        if !suffix.contains('*') {
+            return text.ends_with(suffix);
+        }
+    }
+    // General wildcard fallback
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return text == pattern;
+    }
+    let mut rest = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if let Some(after) = rest.strip_prefix(part) {
+                rest = after;
+            } else {
+                return false;
+            }
+        } else if idx == parts.len() - 1 && !pattern.ends_with('*') {
+            return rest.ends_with(part);
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Default)]
 struct UserEntry {
     name: String,
     is_admin: bool,
+    allowed_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -325,9 +390,9 @@ impl Scheduler {
     /// Load optional user API-key mappings from a simple `users.toml` file:
     /// ```toml
     /// [users]
-    /// travis:admin = "sk-rb-..."
-    /// ivan:admin = "sk-rb-..."
-    /// eliot = "sk-rb-..."
+    /// travis:admin = "sk-rb-..." | *
+    /// ivan:admin   = "sk-rb-..." | *
+    /// nick         = "sk-rb-..." | qwen4-*, flux-*
     /// ```
     pub fn with_users_file(path: Option<&FsPath>) -> Self {
         let sched = Self::new();
@@ -337,7 +402,12 @@ impl Scheduler {
         let Ok(raw) = std::fs::read_to_string(p) else {
             return sched;
         };
-        let mut g = sched.inner.lock().unwrap();
+        sched.load_users_str(&raw);
+        sched
+    }
+
+    pub fn load_users_str(&self, raw: &str) {
+        let mut g = self.inner.lock().unwrap();
         for line in raw.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() || line.starts_with('[') {
@@ -347,7 +417,11 @@ impl Scheduler {
                 continue;
             };
             let lhs = lhs.trim().trim_matches('"');
-            let key = rhs.trim().trim_matches('"').trim_matches('\'');
+            let (key_part, models_part) = match rhs.split_once('|') {
+                Some((k, m)) => (k.trim(), Some(m.trim())),
+                None => (rhs.trim(), None),
+            };
+            let key = key_part.trim_matches('"').trim_matches('\'');
             if lhs.is_empty() || key.is_empty() {
                 continue;
             }
@@ -355,31 +429,90 @@ impl Scheduler {
                 Some((n, role)) => (n.trim(), role.trim().eq_ignore_ascii_case("admin")),
                 None => (lhs, false),
             };
+            let allowed_models: Vec<String> = match models_part {
+                Some(m) if !m.is_empty() => m
+                    .split(',')
+                    .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                _ => vec!["*".to_string()],
+            };
             g.api_keys.insert(
                 key.to_string(),
                 UserEntry {
                     name: name.to_string(),
                     is_admin,
+                    allowed_models,
                 },
             );
             g.admin_users.insert(name.to_string(), is_admin);
         }
-        drop(g);
-        sched
     }
 
-    /// Resolve `(username, is_admin)` from `Authorization: Bearer <key>` or `X-Runbare-User`.
+    pub fn auth_enabled(&self) -> bool {
+        !self.inner.lock().unwrap().api_keys.is_empty()
+    }
+
+    fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
+        if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+            let trimmed = auth.trim();
+            let token = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+                .unwrap_or(trimmed);
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+        if let Some(xkey) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+            let token = xkey.trim();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+        None
+    }
+
+    /// Authenticate an HTTP request.
+    /// - If `users.toml` has keys configured, a matching `Authorization: Bearer <key>`
+    ///   or `x-api-key: <key>` is required (otherwise returns `Err`).
+    /// - If no keys are configured, allows the request using `X-Runbare-User` or `"anonymous"`.
+    pub fn authenticate(&self, headers: &HeaderMap) -> Result<AuthIdentity, String> {
+        let g = self.inner.lock().unwrap();
+        if g.api_keys.is_empty() {
+            let user = headers
+                .get("x-runbare-user")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("anonymous")
+                .to_string();
+            return Ok(AuthIdentity {
+                user,
+                is_admin: false,
+                allowed_models: vec!["*".to_string()],
+            });
+        }
+        let Some(token) = Self::extract_api_key(headers) else {
+            return Err("missing API key (provide Authorization: Bearer <key> or x-api-key)".into());
+        };
+        let Some(entry) = g.api_keys.get(token) else {
+            return Err("invalid API key".into());
+        };
+        Ok(AuthIdentity {
+            user: entry.name.clone(),
+            is_admin: entry.is_admin,
+            allowed_models: entry.allowed_models.clone(),
+        })
+    }
+
+    /// Resolve `(username, is_admin)` from `Authorization: Bearer <key>`, `x-api-key`, or `X-Runbare-User`.
     pub fn resolve_user(&self, headers: &HeaderMap) -> (String, bool) {
         let g = self.inner.lock().unwrap();
-        if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            let token = auth
-                .trim()
-                .strip_prefix("Bearer ")
-                .or_else(|| auth.trim().strip_prefix("bearer "))
-                .unwrap_or(auth.trim());
-            if let Some(entry) = g.api_keys.get(token) {
-                return (entry.name.clone(), entry.is_admin);
-            }
+        if let Some(token) = Self::extract_api_key(headers)
+            && let Some(entry) = g.api_keys.get(token)
+        {
+            return (entry.name.clone(), entry.is_admin);
         }
         if let Some(hdr) = headers.get("x-runbare-user").and_then(|v| v.to_str().ok()) {
             let name = hdr.trim();
@@ -848,5 +981,46 @@ mod tests {
         let forced = s.release_lease_checked(&l.lease_id, Some("travis"), true);
         assert_eq!(forced, Ok(true));
         assert!(s.status().recent_events.iter().any(|e| e.kind == "lease_released"));
+    }
+
+    #[test]
+    fn api_key_auth_and_model_acls_work() {
+        let s = Scheduler::new();
+        assert!(!s.auth_enabled());
+        // No users.toml -> anonymous allowed
+        assert!(s.authenticate(&HeaderMap::new()).is_ok());
+
+        s.load_users_str(
+            r#"
+            [users]
+            ivan:admin = "sk-rb-ivan" | *
+            nick = "sk-rb-nick" | qwen4-*, nemotron-*
+            "#,
+        );
+        assert!(s.auth_enabled());
+
+        // Missing or wrong key -> rejected
+        assert!(s.authenticate(&HeaderMap::new()).is_err());
+        let mut bad = HeaderMap::new();
+        bad.insert("authorization", "Bearer sk-wrong".parse().unwrap());
+        assert!(s.authenticate(&bad).is_err());
+
+        // Valid Bearer key for nick with scoped model ACL
+        let mut h_nick = HeaderMap::new();
+        h_nick.insert("authorization", "Bearer sk-rb-nick".parse().unwrap());
+        let id_nick = s.authenticate(&h_nick).expect("nick auth");
+        assert_eq!(id_nick.user, "nick");
+        assert!(!id_nick.is_admin);
+        assert!(id_nick.can_access_model("hf://tlpinney/qwen4-35b-a3b:latest"));
+        assert!(id_nick.can_access_model("qwen4-35b-a3b"));
+        assert!(!id_nick.can_access_model("flux-dev:latest"));
+
+        // Valid x-api-key (Anthropic) for admin ivan
+        let mut h_ivan = HeaderMap::new();
+        h_ivan.insert("x-api-key", "sk-rb-ivan".parse().unwrap());
+        let id_ivan = s.authenticate(&h_ivan).expect("ivan auth");
+        assert_eq!(id_ivan.user, "ivan");
+        assert!(id_ivan.is_admin);
+        assert!(id_ivan.can_access_model("anything:latest"));
     }
 }

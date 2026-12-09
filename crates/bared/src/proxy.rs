@@ -1,8 +1,9 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -44,8 +45,7 @@ impl axum::extract::FromRef<ProxyState> for Scheduler {
 }
 
 pub fn openai_router(state: ProxyState) -> Router {
-    Router::new()
-        .route("/metrics", get(prometheus_metrics))
+    let v1_routes = Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/scheduler/status", get(scheduler::get_status))
         .route("/v1/scheduler/heartbeat", post(scheduler::post_heartbeat))
@@ -53,7 +53,30 @@ pub fn openai_router(state: ProxyState) -> Router {
         .route("/v1/lease/{id}", delete(scheduler::delete_lease))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic::messages))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_http_auth,
+        ));
+
+    Router::new()
+        .route("/metrics", get(prometheus_metrics))
+        .merge(v1_routes)
         .with_state(state)
+}
+
+async fn require_http_auth(
+    State(state): State<ProxyState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(msg) = state.scheduler.authenticate(req.headers()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse { error: msg }),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn prometheus_metrics(State(state): State<ProxyState>) -> impl IntoResponse {
@@ -232,10 +255,26 @@ pub(crate) async fn evict_idle_for_capacity(
     }
 }
 
-async fn list_models(State(state): State<ProxyState>) -> impl IntoResponse {
+async fn list_models(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth = match state.scheduler.authenticate(&headers) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let mut data = Vec::new();
     if let Ok(images) = state.store.list_images() {
         for img in images {
+            if !auth.can_access_model(&img.reference) {
+                continue;
+            }
             data.push(json!({
                 "id": img.reference,
                 "object": "model",
@@ -248,6 +287,7 @@ async fn list_models(State(state): State<ProxyState>) -> impl IntoResponse {
         "object": "list",
         "data": data,
     }))
+    .into_response()
 }
 
 async fn chat_completions(
@@ -271,8 +311,32 @@ async fn chat_completions(
             .into_response();
     }
 
+    let auth = match state.scheduler.authenticate(&headers) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorResponse { error: msg }),
+            )
+                .into_response();
+        }
+    };
+    let resolved_model = resolve_model_for_proxy(&state, &model, false).await;
+    if !auth.can_access_model(&resolved_model) && !auth.can_access_model(&model) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: format!(
+                    "user '{}' is not permitted to access model '{}'",
+                    auth.user, resolved_model
+                ),
+            }),
+        )
+            .into_response();
+    }
+
     let req_mode = WorkloadMode::parse_header(&headers, WorkloadMode::Streaming);
-    let (req_user, _) = state.scheduler.resolve_user(&headers);
+    let req_user = auth.user;
     let lease_hdr = headers
         .get("x-runbare-lease")
         .and_then(|v| v.to_str().ok())
@@ -295,7 +359,6 @@ async fn chat_completions(
         info!(user = %req_user, mode = ?req_mode, queue_wait_ms = permit.wait_ms(), "request resumed after scheduler wait");
     }
 
-    let resolved_model = resolve_model_for_proxy(&state, &model, false).await;
     let started = Instant::now();
 
     // Find running VM, or auto-boot (scale-to-zero) if pulled in local CAS
