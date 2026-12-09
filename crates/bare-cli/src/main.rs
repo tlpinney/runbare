@@ -236,6 +236,12 @@ enum Commands {
         action: LeaseAction,
     },
 
+    /// Inspect local SQLite telemetry storage or roll older rows into cold Parquet archive files
+    Telemetry {
+        #[command(subcommand)]
+        action: TelemetryAction,
+    },
+
     /// Update bare, bared, and bundled shims to the latest GitHub Release (SHA-256 verified)
     #[command(visible_alias = "upgrade")]
     Update {
@@ -245,6 +251,22 @@ enum Commands {
         /// Skip restarting the bared background service after updating
         #[arg(long)]
         no_restart: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TelemetryAction {
+    /// Show hot SQLite telemetry row counts, DB size, and cold archive stats
+    Stats {
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll rows older than --hot-days from hot SQLite into cold Parquet/JSONL archive files (lossless)
+    Archive {
+        /// Keep the most recent N days in hot SQLite (0 rolls everything up to now)
+        #[arg(long, default_value_t = 7)]
+        hot_days: u64,
     },
 }
 
@@ -444,6 +466,53 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Telemetry { action } => match action {
+            TelemetryAction::Stats { json: as_json } => {
+                let s: serde_json::Value =
+                    uds_json(&sock, Method::GET, "/v1/telemetry/summary", None::<&()>).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&s)?);
+                } else {
+                    println!("db_path:          {}", s["db_path"].as_str().unwrap_or("-"));
+                    println!(
+                        "db_size:          {}",
+                        human_bytes(s["db_size_bytes"].as_u64().unwrap_or(0))
+                    );
+                    println!(
+                        "hot_rows:         metrics={} traces={} spans={} gpu_procs={}",
+                        s["metrics_rows"].as_u64().unwrap_or(0),
+                        s["trace_rows"].as_u64().unwrap_or(0),
+                        s["span_rows"].as_u64().unwrap_or(0),
+                        s["gpu_process_rows"].as_u64().unwrap_or(0),
+                    );
+                    println!(
+                        "archive_dir:      {} ({} files, {})",
+                        s["archive_dir"].as_str().unwrap_or("-"),
+                        s["archive_files"].as_u64().unwrap_or(0),
+                        human_bytes(s["archive_bytes"].as_u64().unwrap_or(0)),
+                    );
+                }
+            }
+            TelemetryAction::Archive { hot_days } => {
+                let body = serde_json::json!({ "hot_days": hot_days });
+                let r: serde_json::Value =
+                    uds_json(&sock, Method::POST, "/v1/telemetry/archive", Some(&body)).await?;
+                println!(
+                    "archived {} rows (older than {}d) as {} -> {} files",
+                    r["rows_archived"].as_u64().unwrap_or(0),
+                    r["hot_days"].as_u64().unwrap_or(hot_days),
+                    r["format"].as_str().unwrap_or("-"),
+                    r["files_written"].as_array().map(|a| a.len()).unwrap_or(0),
+                );
+                if let Some(files) = r["files_written"].as_array() {
+                    for f in files {
+                        if let Some(p) = f.as_str() {
+                            println!("  - {p}");
+                        }
+                    }
+                }
+            }
+        },
         Commands::Lease { action } => match action {
             LeaseAction::Acquire {
                 reason,

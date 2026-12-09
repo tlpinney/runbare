@@ -5,6 +5,7 @@ mod metrics;
 mod proxy;
 mod scheduler;
 mod supervisor;
+mod telemetry;
 
 use anyhow::Result;
 use axum::{
@@ -35,6 +36,7 @@ use crate::metrics::MetricsRegistry;
 use crate::proxy::{ProxyState, evict_idle_for_capacity, openai_router};
 use crate::scheduler::Scheduler;
 use crate::supervisor::ShimSupervisor;
+use crate::telemetry::TelemetryStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DaemonMode {
@@ -100,6 +102,7 @@ struct AppState {
     supervisor: Arc<ShimSupervisor>,
     metrics: MetricsRegistry,
     scheduler: Scheduler,
+    telemetry: TelemetryStore,
     openai_listen: Option<String>,
     mode: DaemonMode,
     max_loaded_models: Option<usize>,
@@ -185,18 +188,74 @@ async fn main() -> Result<()> {
         },
     };
 
+    let telemetry = TelemetryStore::open(&data_dir)?;
+    metrics.set_telemetry(telemetry.clone());
+
     let default_users_path = PathBuf::from("/etc/runbare/users.toml");
     let users_path = args
         .users_file
         .as_deref()
         .or_else(|| default_users_path.exists().then_some(default_users_path.as_path()));
     let scheduler = Scheduler::with_users_file(users_path);
+
+    // Background telemetry persistence: 5s metrics, 15s GPU processes, daily rollover (>7d)
+    {
+        let t_store = telemetry.clone();
+        let t_sup = Arc::clone(&supervisor);
+        let t_metrics = metrics.clone();
+        let t_sched = scheduler.clone();
+        let t_listen = openai_listen.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            let mut tick_count: u64 = 0;
+            loop {
+                interval.tick().await;
+                tick_count = tick_count.wrapping_add(1);
+                let vms = t_sup.list().await;
+                let managed_pids: std::collections::HashSet<u32> =
+                    vms.iter().filter_map(|v| v.pid).collect();
+                let snap = t_metrics.snapshot(
+                    vms,
+                    env!("CARGO_PKG_VERSION").into(),
+                    Platform::current(),
+                    t_listen.clone(),
+                );
+                let sc = t_sched.status();
+                let mut gpu = tokio::task::spawn_blocking(dashboard::sample_gpu_cached)
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(ref mut g) = gpu {
+                    for p in &mut g.processes {
+                        p.managed = managed_pids.contains(&p.pid);
+                    }
+                }
+                let st_clone = t_store.clone();
+                let record_procs = tick_count % 3 == 0;
+                let run_rollover = tick_count % 17_280 == 0; // every ~24h
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_clone.record_sample(&snap, &sc, gpu.as_ref());
+                    if record_procs && let Some(ref g) = gpu {
+                        st_clone.record_gpu_processes(g);
+                    }
+                    if run_rollover {
+                        if let Err(e) = st_clone.archive_older_than(7) {
+                            warn!(error = %e, "daily telemetry rollover failed");
+                        }
+                    }
+                })
+                .await;
+            }
+        });
+    }
+
     let state = AppState {
         store: Arc::clone(&store),
         registry,
         supervisor: Arc::clone(&supervisor),
         metrics: metrics.clone(),
         scheduler: scheduler.clone(),
+        telemetry: telemetry.clone(),
         openai_listen: openai_listen.clone(),
         mode: args.mode,
         max_loaded_models,
@@ -206,6 +265,8 @@ async fn main() -> Result<()> {
         .route("/v1/health", get(health))
         .route("/v1/stats", get(stats))
         .route("/v1/traces", get(list_traces))
+        .route("/v1/telemetry/summary", get(telemetry_summary))
+        .route("/v1/telemetry/archive", post(telemetry_archive))
         .route("/v1/gpu", get(dashboard::get_gpu))
         .route("/v1/scheduler/status", get(scheduler::get_status))
         .route("/v1/scheduler/heartbeat", post(scheduler::post_heartbeat))
@@ -308,6 +369,42 @@ async fn list_traces(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50);
     Json(s.metrics.traces(q.since, limit))
+}
+
+async fn telemetry_summary(State(s): State<AppState>) -> impl IntoResponse {
+    let store = s.telemetry.clone();
+    let sum = tokio::task::spawn_blocking(move || store.summary())
+        .await
+        .unwrap();
+    (StatusCode::OK, Json(sum))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ArchiveBody {
+    #[serde(default = "default_hot_days")]
+    hot_days: u64,
+}
+fn default_hot_days() -> u64 {
+    7
+}
+
+async fn telemetry_archive(
+    State(s): State<AppState>,
+    Json(body): Json<ArchiveBody>,
+) -> impl IntoResponse {
+    let store = s.telemetry.clone();
+    let hot_days = body.hot_days;
+    match tokio::task::spawn_blocking(move || store.archive_older_than(hot_days)).await {
+        Ok(Ok(rep)) => (StatusCode::OK, Json(serde_json::to_value(rep).unwrap())),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("{e:#}") })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("{e}") })),
+        ),
+    }
 }
 
 async fn list_images(State(s): State<AppState>) -> Response {

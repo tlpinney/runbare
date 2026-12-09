@@ -42,6 +42,8 @@ impl VmMetrics {
     }
 }
 
+use crate::telemetry::TelemetryStore;
+
 struct Inner {
     started_at: Instant,
     idle_timeout: Option<Duration>,
@@ -51,6 +53,7 @@ struct Inner {
     tok_s_history: VecDeque<u64>,
     next_trace_id: u64,
     traces: VecDeque<RequestTrace>,
+    telemetry: Option<TelemetryStore>,
 }
 
 #[derive(Clone)]
@@ -74,8 +77,13 @@ impl MetricsRegistry {
                 tok_s_history: hist,
                 next_trace_id: 1,
                 traces: VecDeque::with_capacity(TRACE_CAP),
+                telemetry: None,
             })),
         }
+    }
+
+    pub fn set_telemetry(&self, store: TelemetryStore) {
+        self.inner.lock().unwrap().telemetry = Some(store);
     }
 
     pub fn record_trace(&self, mut trace: RequestTrace) -> u64 {
@@ -86,7 +94,12 @@ impl MetricsRegistry {
         if g.traces.len() >= TRACE_CAP {
             g.traces.pop_front();
         }
-        g.traces.push_back(trace);
+        g.traces.push_back(trace.clone());
+        let tel = g.telemetry.clone();
+        drop(g);
+        if let Some(store) = tel {
+            store.record_trace_and_spans("proxy", &trace);
+        }
         id
     }
 
