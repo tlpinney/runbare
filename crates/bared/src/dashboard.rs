@@ -14,12 +14,22 @@ use crate::proxy::ProxyState;
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 #[derive(Debug, Clone, Serialize)]
+pub struct GpuProcess {
+    pub pid: u32,
+    pub name: String,
+    pub memory_mib: Option<u64>,
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct GpuStats {
     pub name: String,
     pub utilization_pct: Option<u32>,
     pub temperature_c: Option<u32>,
     pub memory_used_mib: Option<u64>,
     pub memory_total_mib: Option<u64>,
+    #[serde(default)]
+    pub processes: Vec<GpuProcess>,
 }
 
 struct CachedGpu {
@@ -64,7 +74,46 @@ fn parse_nvidia_smi_line(line: &str) -> Option<GpuStats> {
         temperature_c: parse_u32_opt(parts[2]),
         memory_used_mib: parse_u64_opt(parts[3]),
         memory_total_mib: parse_u64_opt(parts[4]),
+        processes: Vec::new(),
     })
+}
+
+fn parse_nvidia_proc_line(line: &str) -> Option<GpuProcess> {
+    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let pid = parts[0].parse::<u32>().ok()?;
+    let raw_name = parts[1];
+    if raw_name.is_empty() {
+        return None;
+    }
+    // Keep last two path components when long (e.g. "ComfyUI/venv/bin/python" -> "bin/python" or friendly path)
+    let name = raw_name.to_string();
+    let memory_mib = parse_u64_opt(parts[2]);
+    Some(GpuProcess {
+        pid,
+        name,
+        memory_mib,
+        managed: false,
+    })
+}
+
+fn query_nvidia_processes() -> Vec<GpuProcess> {
+    let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,process_name,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.lines().filter_map(parse_nvidia_proc_line).collect()
 }
 
 fn query_nvidia_smi() -> Option<GpuStats> {
@@ -79,7 +128,9 @@ fn query_nvidia_smi() -> Option<GpuStats> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().find_map(parse_nvidia_smi_line)
+    let mut gpu = stdout.lines().find_map(parse_nvidia_smi_line)?;
+    gpu.processes = query_nvidia_processes();
+    Some(gpu)
 }
 
 #[cfg(target_os = "macos")]
@@ -120,6 +171,7 @@ fn query_apple_gpu() -> Option<GpuStats> {
         temperature_c: None,
         memory_used_mib: mem_mib,
         memory_total_mib: None,
+        processes: Vec::new(),
     })
 }
 
@@ -142,6 +194,8 @@ pub async fn get_gpu() -> impl IntoResponse {
 
 pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoResponse {
     let vms = state.supervisor.list().await;
+    let managed_pids: std::collections::HashSet<u32> =
+        vms.iter().filter_map(|v| v.pid).collect();
     let stats = state.metrics.snapshot(
         vms,
         env!("CARGO_PKG_VERSION").into(),
@@ -150,10 +204,15 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
     );
     let scheduler = state.scheduler.status();
     let traces = state.metrics.traces(None, 15);
-    let gpu = tokio::task::spawn_blocking(sample_gpu_cached)
+    let mut gpu = tokio::task::spawn_blocking(sample_gpu_cached)
         .await
         .ok()
         .flatten();
+    if let Some(ref mut g) = gpu {
+        for p in &mut g.processes {
+            p.managed = managed_pids.contains(&p.pid);
+        }
+    }
 
     Json(serde_json::json!({
         "stats": stats,
@@ -180,5 +239,10 @@ mod tests {
         let g2 = parse_nvidia_smi_line("NVIDIA L4, 42, 58, 12400, 23034").unwrap();
         assert_eq!(g2.memory_used_mib, Some(12400));
         assert_eq!(g2.memory_total_mib, Some(23034));
+
+        let p = parse_nvidia_proc_line("2715, /home/eliot/ComfyUI/venv/bin/python, 28747").unwrap();
+        assert_eq!(p.pid, 2715);
+        assert_eq!(p.memory_mib, Some(28747));
+        assert!(!p.managed);
     }
 }

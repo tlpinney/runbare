@@ -135,6 +135,17 @@
       </div>
     </div>
 
+    <!-- GPU Processes (runbare + external) -->
+    <div class="card">
+      <div class="card-title"><span>GPU Processes (runbare &amp; External)</span><span id="gpu-proc-count" class="mono">0</span></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>PID</th><th>Source</th><th>Process</th><th>GPU Mem</th></tr></thead>
+          <tbody id="gpu-proc-rows"><tr><td colspan="4" class="muted">No active GPU compute processes reported</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Recent Requests -->
     <div class="card">
       <div class="card-title"><span>Recent Requests</span><span class="muted mono"><a href="/metrics" style="color:var(--accent);text-decoration:none">/metrics (Prometheus)</a></span></div>
@@ -294,6 +305,24 @@
               <td class="muted">${esc(e.detail)}</td>
             </tr>`).join('')
           : '<tr><td colspan="4" class="muted">No scheduler events yet</td></tr>';
+
+        // GPU Processes (runbare + external)
+        const procs = gpu?.processes || [];
+        document.getElementById('gpu-proc-count').textContent = `${procs.length}`;
+        document.getElementById('gpu-proc-rows').innerHTML = procs.length
+          ? procs.map(p => {
+              const badge = p.managed
+                ? '<span class="tag mono" style="color:var(--accent);border-color:var(--accent)">runbare</span>'
+                : '<span class="tag mono" style="color:var(--amber);border-color:var(--amber)">external</span>';
+              const mem = p.memory_mib != null ? `${(p.memory_mib / 1024).toFixed(1)} GiB` : '—';
+              return `<tr>
+                <td class="mono muted">${p.pid}</td>
+                <td>${badge}</td>
+                <td class="mono">${esc(p.name)}</td>
+                <td class="mono">${mem}</td>
+              </tr>`;
+            }).join('')
+          : '<tr><td colspan="4" class="muted">No active GPU compute processes reported</td></tr>';
 
         // Traces
         const traces = (d.traces || []).slice().reverse();
