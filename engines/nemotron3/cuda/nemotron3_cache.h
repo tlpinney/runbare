@@ -12,6 +12,7 @@ enum TensorKind : uint32_t {
     KIND_FP8   = 1,
     KIND_NVFP4 = 2,
     KIND_F32   = 3,
+    KIND_Q3_32 = 4, // Bit-planar 3-bit mid-riser (12B weights + 1B FP8 scale per 32 elems = 3.25 bpw)
 };
 
 struct FileHeader {

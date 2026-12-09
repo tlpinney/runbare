@@ -48,6 +48,18 @@ void rb_nem3_moe_down_accum_nvfp4(
     void* out_latent_bf16,
     uint32_t B, uint32_t topK, uint32_t L, uint32_t I);
 
+// Bit-planar Q3_32 (3.25 bpw) routed expert kernels (48.2 GiB total 120B footprint!)
+void rb_nem3_moe_up_relu2_q3(
+    const void* up_w_u32, const void* up_s_fp8, const float* up_s2_f32,
+    const void* z_bf16, const int32_t* topk_ids, void* inter_bf16,
+    uint32_t B, uint32_t topK, uint32_t I, uint32_t L);
+
+void rb_nem3_moe_down_accum_q3(
+    const void* dn_w_u32, const void* dn_s_fp8, const float* dn_s2_f32,
+    const void* inter_bf16, const int32_t* topk_ids, const float* topk_wts,
+    void* out_latent_bf16,
+    uint32_t B, uint32_t topK, uint32_t L, uint32_t I);
+
 // Mamba-2 SSM (H=128, P=64, N=128, G=8, conv_dim=10240, conv_k=4)
 void rb_nem3_mamba2_conv1d_silu(
     const void* in_proj_bf16, const void* conv_w_bf16, const void* conv_b_bf16,

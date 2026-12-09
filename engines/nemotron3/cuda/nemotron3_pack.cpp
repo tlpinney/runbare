@@ -295,19 +295,177 @@ static void quantize_f32_to_nvfp4(const float* src, uint64_t N, uint64_t K,
     }
 }
 
+static const float kE2M1Host[16] = {
+    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+static int repack_nvfp4_cache_to_q3(const std::string& inPath, const std::string& outPath) {
+    int ifd = open(inPath.c_str(), O_RDONLY);
+    if (ifd < 0) { perror(inPath.c_str()); return 1; }
+    nem3_cache::FileHeader ihdr{};
+    if (!pread_all(ifd, &ihdr, sizeof(ihdr), 0) || memcmp(ihdr.magic, nem3_cache::MAGIC, 8) != 0) {
+        fprintf(stderr, "[repack-q3] invalid input cache\n");
+        close(ifd);
+        return 1;
+    }
+    std::vector<nem3_cache::TensorEntry> inEnt(ihdr.num_entries);
+    pread_all(ifd, inEnt.data(), inEnt.size() * sizeof(nem3_cache::TensorEntry), sizeof(ihdr));
+
+    std::vector<nem3_cache::TensorEntry> outEnt = inEnt;
+    uint64_t cur_off = 0;
+    for (auto& e : outEnt) {
+        std::string nm(e.name);
+        bool is_moe = (e.kind == nem3_cache::KIND_NVFP4 && e.s2_bytes > 0 &&
+                       (nm.find("moe_up") != std::string::npos || nm.find("moe_dn") != std::string::npos));
+        if (is_moe) {
+            // NVFP4 has 0.5 B/elem (data_bytes = total_elems / 2) -> total_elems = data_bytes * 2
+            uint64_t total_elems = e.data_bytes * 2;
+            uint64_t nblk32 = total_elems / 32;
+            e.kind = nem3_cache::KIND_Q3_32;
+            e.data_offset  = cur_off; e.data_bytes  = nblk32 * 12; cur_off = nem3_cache::align64(cur_off + e.data_bytes);
+            e.scale_offset = cur_off; e.scale_bytes = nblk32;      cur_off = nem3_cache::align64(cur_off + e.scale_bytes);
+            e.s2_offset    = cur_off; /* e.s2_bytes unchanged */   cur_off = nem3_cache::align64(cur_off + e.s2_bytes);
+        } else {
+            e.data_offset = cur_off; cur_off = nem3_cache::align64(cur_off + e.data_bytes);
+            if (e.scale_bytes > 0) { e.scale_offset = cur_off; cur_off = nem3_cache::align64(cur_off + e.scale_bytes); }
+            if (e.s2_bytes > 0)    { e.s2_offset    = cur_off; cur_off = nem3_cache::align64(cur_off + e.s2_bytes); }
+        }
+    }
+
+    uint64_t meta_bytes = sizeof(nem3_cache::FileHeader) + outEnt.size() * sizeof(nem3_cache::TensorEntry);
+    uint64_t out_base = nem3_cache::align4096(meta_bytes);
+    nem3_cache::FileHeader ohdr = ihdr;
+    ohdr.data_base_offset = out_base;
+    ohdr.data_total_bytes = cur_off;
+
+    fprintf(stderr, "[repack-q3] %.2f GiB -> %.2f GiB (%s)\n",
+            (double)ihdr.data_total_bytes / (1024.0 * 1024.0 * 1024.0),
+            (double)cur_off / (1024.0 * 1024.0 * 1024.0), outPath.c_str());
+
+    int ofd = open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (ofd < 0) { perror(outPath.c_str()); close(ifd); return 1; }
+    pwrite_all(ofd, &ohdr, sizeof(ohdr), 0);
+    pwrite_all(ofd, outEnt.data(), outEnt.size() * sizeof(nem3_cache::TensorEntry), sizeof(ohdr));
+
+    std::vector<uint8_t> buf(64 * 1024 * 1024);
+    int moe_done = 0;
+    for (size_t i = 0; i < inEnt.size(); ++i) {
+        const auto& ie = inEnt[i];
+        const auto& oe = outEnt[i];
+        if (oe.kind == nem3_cache::KIND_Q3_32) {
+            const uint32_t numEx = (uint32_t)(ie.s2_bytes / sizeof(float));
+            const uint64_t in_w_e = ie.data_bytes / numEx;
+            const uint64_t in_s_e = ie.scale_bytes / numEx;
+            const uint64_t elems_e = in_w_e * 2;
+            const uint64_t nblk32_e = elems_e / 32;
+            const uint64_t out_w_e = nblk32_e * 12;
+            const uint64_t out_s_e = nblk32_e;
+
+            std::vector<float> s2_in(numEx);
+            pread_all(ifd, s2_in.data(), ie.s2_bytes, ihdr.data_base_offset + ie.s2_offset);
+            std::vector<float> s2_out(numEx, 1.0f);
+
+            const int nT = 8;
+            std::vector<std::thread> ths;
+            for (int t = 0; t < nT; ++t) {
+                ths.emplace_back([&, t]() {
+                    std::vector<uint8_t> iw(in_w_e), is(in_s_e);
+                    std::vector<uint32_t> ow(nblk32_e * 3);
+                    std::vector<uint8_t> os(nblk32_e);
+                    std::vector<float> vals(elems_e);
+                    for (uint32_t ex = (uint32_t)t; ex < numEx; ex += (uint32_t)nT) {
+                        pread_all(ifd, iw.data(), in_w_e, ihdr.data_base_offset + ie.data_offset + (uint64_t)ex * in_w_e);
+                        pread_all(ifd, is.data(), in_s_e, ihdr.data_base_offset + ie.scale_offset + (uint64_t)ex * in_s_e);
+                        float s2 = s2_in[ex];
+                        float amax = 0.0f;
+                        for (uint64_t b16 = 0; b16 < in_s_e; ++b16) {
+                            float sc = fp8_e4m3_to_f32_pos(is[b16]) * s2;
+                            const uint8_t* wp = iw.data() + b16 * 8;
+                            float* vp = vals.data() + b16 * 16;
+                            for (int k = 0; k < 8; ++k) {
+                                uint8_t byte = wp[k];
+                                float v0 = kE2M1Host[byte & 0xF] * sc;
+                                float v1 = kE2M1Host[byte >> 4] * sc;
+                                vp[2 * k] = v0;
+                                vp[2 * k + 1] = v1;
+                                amax = std::max(amax, std::max(fabsf(v0), fabsf(v1)));
+                            }
+                        }
+                        float ns2 = std::max(amax / (3.5f * 448.0f), 1e-12f);
+                        s2_out[ex] = ns2;
+                        for (uint64_t b = 0; b < nblk32_e; ++b) {
+                            const float* vp = vals.data() + b * 32;
+                            float bmax = 0.0f;
+                            for (int k = 0; k < 32; ++k) bmax = std::max(bmax, fabsf(vp[k]));
+                            uint8_t su8 = f32_to_fp8_e4m3_pos(bmax / (3.5f * ns2));
+                            os[b] = su8;
+                            float sc = fp8_e4m3_to_f32_pos(su8) * ns2;
+                            float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                            uint32_t b0 = 0, b1 = 0, b2 = 0;
+                            for (int k = 0; k < 32; ++k) {
+                                int q = (int)lrintf(vp[k] * inv + 3.5f);
+                                if (q < 0) q = 0;
+                                if (q > 7) q = 7;
+                                if (q & 1) b0 |= (1u << k);
+                                if (q & 2) b1 |= (1u << k);
+                                if (q & 4) b2 |= (1u << k);
+                            }
+                            ow[b * 3 + 0] = b0;
+                            ow[b * 3 + 1] = b1;
+                            ow[b * 3 + 2] = b2;
+                        }
+                        pwrite_all(ofd, ow.data(), out_w_e, out_base + oe.data_offset + (uint64_t)ex * out_w_e);
+                        pwrite_all(ofd, os.data(), out_s_e, out_base + oe.scale_offset + (uint64_t)ex * out_s_e);
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+            pwrite_all(ofd, s2_out.data(), oe.s2_bytes, out_base + oe.s2_offset);
+            moe_done++;
+            if (moe_done % 10 == 0 || moe_done == 80) {
+                fprintf(stderr, "[repack-q3]   %d / 80 MoE tensors\n", moe_done);
+            }
+        } else {
+            auto copy_seg = [&](uint64_t ioff, uint64_t ooff, uint64_t len) {
+                uint64_t rem = len, pos = 0;
+                while (rem > 0) {
+                    size_t chunk = (size_t)std::min<uint64_t>(rem, buf.size());
+                    pread_all(ifd, buf.data(), chunk, ihdr.data_base_offset + ioff + pos);
+                    pwrite_all(ofd, buf.data(), chunk, out_base + ooff + pos);
+                    pos += chunk; rem -= chunk;
+                }
+            };
+            copy_seg(ie.data_offset, oe.data_offset, ie.data_bytes);
+            if (ie.scale_bytes > 0) copy_seg(ie.scale_offset, oe.scale_offset, ie.scale_bytes);
+            if (ie.s2_bytes > 0)    copy_seg(ie.s2_offset, oe.s2_offset, ie.s2_bytes);
+        }
+    }
+    close(ifd);
+    close(ofd);
+    fprintf(stderr, "[repack-q3] DONE! Wrote %.2f GiB to %s\n",
+            (double)(out_base + cur_off) / (1024.0 * 1024.0 * 1024.0), outPath.c_str());
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool packMtp = false;
     bool compact = false;
+    bool repackQ3 = false;
     std::vector<std::string> posArgs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--pack-mtp") packMtp = true;
         else if (a == "--compact") compact = true;
+        else if (a == "--repack-q3") repackQ3 = true;
         else posArgs.push_back(a);
     }
     if (posArgs.size() < 2) {
-        fprintf(stderr, "Usage: runbare-nemotron3-pack [--pack-mtp | --compact] <hf_model_dir> <out.rbcache>\n");
+        fprintf(stderr, "Usage: runbare-nemotron3-pack [--pack-mtp | --compact | --repack-q3] <in> <out.rbcache>\n");
         return 1;
+    }
+    if (repackQ3) {
+        return repack_nvfp4_cache_to_q3(posArgs[0], posArgs[1]);
     }
     std::string modelDir = posArgs[0];
     std::string outPath  = posArgs[1];

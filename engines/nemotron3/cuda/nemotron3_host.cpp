@@ -35,6 +35,7 @@ struct LinearRef {
 };
 
 struct StackedMoERef {
+    uint32_t kind = nem3_cache::KIND_NVFP4;
     const void* w = nullptr;
     const void* s = nullptr;
     const float* s2 = nullptr;
@@ -296,6 +297,7 @@ struct Nemotron3Engine {
         auto get_moe = [&](const std::string& name) -> StackedMoERef {
             const auto& e = emap.at(name);
             StackedMoERef r;
+            r.kind = e.kind;
             r.w = ptr_at(e.data_offset, e.data_bytes);
             r.s = ptr_at(e.scale_offset, e.scale_bytes);
             r.s2 = (const float*)ptr_at(e.s2_offset, e.s2_bytes);
@@ -431,7 +433,7 @@ struct Nemotron3Engine {
         };
         auto get_moe = [&](const std::string& n) -> StackedMoERef {
             const auto& e = emap.at(n);
-            return {mtpPool + e.data_offset, mtpPool + e.scale_offset, (const float*)(mtpPool + e.s2_offset)};
+            return {e.kind, mtpPool + e.data_offset, mtpPool + e.scale_offset, (const float*)(mtpPool + e.s2_offset), false};
         };
 
         mtp.enorm = get_raw("mtp.enorm");
@@ -486,11 +488,19 @@ struct Nemotron3Engine {
 
     void run_moe_routed(const LayerWeights& lw, uint32_t B) {
         if (!lw.moe_up.on_mmap && !lw.moe_dn.on_mmap) {
-            rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
-                                       d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
-            rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
-                                         d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
-                                         B, MOE_TOPK, MOE_L, MOE_I);
+            if (lw.moe_up.kind == nem3_cache::KIND_Q3_32) {
+                rb_nem3_moe_up_relu2_q3(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                        d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
+                rb_nem3_moe_down_accum_q3(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                          d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                          B, MOE_TOPK, MOE_L, MOE_I);
+            } else {
+                rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                           d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
+                rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                             d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                             B, MOE_TOPK, MOE_L, MOE_I);
+            }
             return;
         }
         // Spilled MoE layer: stage ONLY active unique experts from Linux page cache into managed buffer!
