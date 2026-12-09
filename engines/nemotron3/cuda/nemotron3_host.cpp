@@ -110,13 +110,44 @@ struct Nemotron3Engine {
     int attnIdx[NLAYERS];
     uint32_t numMamba = 0, numAttn = 0;
 
-    // Persistent states
-    std::vector<void*> convStates;   // [numMamba] BF16 [10240 * 3]
-    std::vector<float*> ssmStates;   // [numMamba] F32  [128 * 64 * 128]
+    // Persistent states (5-slot zero-copy ring per Mamba-2 layer for B<=4 MTP verify rollback!)
+    static constexpr uint32_t RING_SLOTS = 5;
+    std::vector<void*> convRing;     // [numMamba * 5] BF16 [10240 * 3]
+    std::vector<float*> ssmRing;     // [numMamba * 5] F32  [128 * 64 * 128]
+    std::vector<uint32_t> curSlot;   // [numMamba] active slot in [0..4]
     std::vector<void*> kCaches;      // [numAttn]  BF16 [ctxCap * 2 * 128]
     std::vector<void*> vCaches;      // [numAttn]  BF16 [ctxCap * 2 * 128]
     uint32_t ctxCap = 8192;
     uint32_t pos = 0;
+
+    // Optional native MTP sidecar (mtp.layers.0 '*' + mtp.layers.1 'E')
+    bool hasMtp = false;
+    int draftK = 0;
+    uint8_t* mtpPool = nullptr;
+    size_t mtpBytes = 0;
+    struct MtpWeights {
+        const void* enorm = nullptr;
+        const void* hnorm = nullptr;
+        LinearRef eh_proj;
+        const void* l0_norm = nullptr;
+        LinearRef l0_q, l0_k, l0_v, l0_o;
+        const void* l1_norm = nullptr;
+        const void* l1_fnorm = nullptr;
+        const void* l1_gate_w = nullptr;
+        const float* l1_gate_bias = nullptr;
+        LinearRef l1_fc1, l1_fc2, l1_sh_up, l1_sh_dn;
+        StackedMoERef l1_moe_up, l1_moe_dn;
+    } mtp;
+    void* mtpKCache = nullptr;
+    void* mtpVCache = nullptr;
+    uint32_t mtpPos = 0;
+    void* d_lastH = nullptr;    // [1, D] BF16 (backbone hidden state for MTP)
+    void* d_mtp_e = nullptr;    // [1, D] BF16
+    void* d_mtp_en = nullptr;   // [1, D] BF16
+    void* d_mtp_hn = nullptr;   // [1, D] BF16
+    void* d_mtp_eh = nullptr;   // [1, 2*D] BF16
+    void* d_mtp_h = nullptr;    // [1, D] BF16
+    uint64_t totalDrafted = 0, totalAccepted = 0;
 
     // Scratch buffers
     int32_t* d_ids = nullptr;
@@ -256,12 +287,13 @@ struct Nemotron3Engine {
             }
         }
 
-        // Allocate persistent states
-        convStates.resize(numMamba);
-        ssmStates.resize(numMamba);
-        for (uint32_t i = 0; i < numMamba; ++i) {
-            convStates[i] = rb_nem3_alloc_device((size_t)MAMBA_CONV_DIM * (MAMBA_CONV_K - 1) * 2);
-            ssmStates[i]  = (float*)rb_nem3_alloc_device((size_t)MAMBA_H * MAMBA_P * MAMBA_N * sizeof(float));
+        // Allocate persistent states (5-slot zero-copy ring per Mamba-2 layer)
+        convRing.resize((size_t)numMamba * RING_SLOTS);
+        ssmRing.resize((size_t)numMamba * RING_SLOTS);
+        curSlot.assign(numMamba, 0);
+        for (uint32_t i = 0; i < numMamba * RING_SLOTS; ++i) {
+            convRing[i] = rb_nem3_alloc_device((size_t)MAMBA_CONV_DIM * (MAMBA_CONV_K - 1) * 2);
+            ssmRing[i]  = (float*)rb_nem3_alloc_device((size_t)MAMBA_H * MAMBA_P * MAMBA_N * sizeof(float));
         }
         kCaches.resize(numAttn);
         vCaches.resize(numAttn);
@@ -270,6 +302,7 @@ struct Nemotron3Engine {
             kCaches[i] = rb_nem3_alloc_device(kvb);
             vCaches[i] = rb_nem3_alloc_device(kvb);
         }
+        d_lastH = rb_nem3_alloc_device((size_t)D * 2);
 
         // Allocate scratch buffers
         d_ids       = (int32_t*)rb_nem3_alloc_device(MAX_B * sizeof(int32_t));
@@ -299,11 +332,82 @@ struct Nemotron3Engine {
         return true;
     }
 
+    bool init_mtp(const std::string& mtpPath, int k) {
+        int fd = open(mtpPath.c_str(), O_RDONLY);
+        if (fd < 0) { perror(mtpPath.c_str()); return false; }
+        nem3_cache::FileHeader hdr{};
+        if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
+            memcmp(hdr.magic, nem3_cache::MAGIC, 8) != 0) {
+            close(fd); return false;
+        }
+        std::vector<nem3_cache::TensorEntry> entries(hdr.num_entries);
+        size_t ebytes = entries.size() * sizeof(nem3_cache::TensorEntry);
+        if (pread(fd, entries.data(), ebytes, sizeof(hdr)) != (ssize_t)ebytes) {
+            close(fd); return false;
+        }
+        mtpBytes = hdr.data_total_bytes;
+        mtpPool = (uint8_t*)rb_nem3_alloc_managed(mtpBytes);
+        if (!mtpPool) { close(fd); return false; }
+        size_t off = 0;
+        while (off < mtpBytes) {
+            size_t want = std::min((size_t)(16 * 1024 * 1024), mtpBytes - off);
+            ssize_t n = pread(fd, mtpPool + off, want, (off_t)(hdr.data_base_offset + off));
+            if (n <= 0) break;
+            off += (size_t)n;
+        }
+        close(fd);
+
+        std::unordered_map<std::string, nem3_cache::TensorEntry> emap;
+        for (const auto& e : entries) emap[e.name] = e;
+        auto get_raw = [&](const std::string& n) -> const void* { return mtpPool + emap.at(n).data_offset; };
+        auto get_lin = [&](const std::string& n) -> LinearRef {
+            const auto& e = emap.at(n);
+            return {e.kind, e.scale, mtpPool + e.data_offset, e.scale_bytes ? mtpPool + e.scale_offset : nullptr};
+        };
+        auto get_moe = [&](const std::string& n) -> StackedMoERef {
+            const auto& e = emap.at(n);
+            return {mtpPool + e.data_offset, mtpPool + e.scale_offset, (const float*)(mtpPool + e.s2_offset)};
+        };
+
+        mtp.enorm = get_raw("mtp.enorm");
+        mtp.hnorm = get_raw("mtp.hnorm");
+        mtp.eh_proj = get_lin("mtp.eh_proj");
+        mtp.l0_norm = get_raw("mtp.L0.norm");
+        mtp.l0_q = get_lin("mtp.L0.q_proj");
+        mtp.l0_k = get_lin("mtp.L0.k_proj");
+        mtp.l0_v = get_lin("mtp.L0.v_proj");
+        mtp.l0_o = get_lin("mtp.L0.o_proj");
+        mtp.l1_norm = get_raw("mtp.L1.norm");
+        mtp.l1_fnorm = get_raw("mtp.L1.fnorm");
+        mtp.l1_gate_w = get_raw("mtp.L1.gate_w");
+        mtp.l1_gate_bias = (const float*)get_raw("mtp.L1.gate_bias");
+        mtp.l1_fc1 = get_lin("mtp.L1.fc1");
+        mtp.l1_fc2 = get_lin("mtp.L1.fc2");
+        mtp.l1_sh_up = get_lin("mtp.L1.sh_up");
+        mtp.l1_sh_dn = get_lin("mtp.L1.sh_dn");
+        mtp.l1_moe_up = get_moe("mtp.L1.moe_up");
+        mtp.l1_moe_dn = get_moe("mtp.L1.moe_dn");
+
+        size_t kvb = (size_t)ctxCap * ATTN_HKV * ATTN_HD * 2;
+        mtpKCache = rb_nem3_alloc_device(kvb);
+        mtpVCache = rb_nem3_alloc_device(kvb);
+        d_mtp_e  = rb_nem3_alloc_device((size_t)D * 2);
+        d_mtp_en = rb_nem3_alloc_device((size_t)D * 2);
+        d_mtp_hn = rb_nem3_alloc_device((size_t)D * 2);
+        d_mtp_eh = rb_nem3_alloc_device((size_t)2 * D * 2);
+        d_mtp_h  = rb_nem3_alloc_device((size_t)D * 2);
+        hasMtp = true;
+        draftK = std::max(0, std::min(3, k));
+        return true;
+    }
+
     void reset() {
         pos = 0;
+        mtpPos = 0;
+        curSlot.assign(numMamba, 0);
         for (uint32_t i = 0; i < numMamba; ++i) {
-            rb_nem3_memset(convStates[i], 0, (size_t)MAMBA_CONV_DIM * (MAMBA_CONV_K - 1) * 2);
-            rb_nem3_memset(ssmStates[i],  0, (size_t)MAMBA_H * MAMBA_P * MAMBA_N * sizeof(float));
+            rb_nem3_memset(convRing[(size_t)i * RING_SLOTS], 0, (size_t)MAMBA_CONV_DIM * (MAMBA_CONV_K - 1) * 2);
+            rb_nem3_memset(ssmRing[(size_t)i * RING_SLOTS],  0, (size_t)MAMBA_H * MAMBA_P * MAMBA_N * sizeof(float));
         }
         rb_nem3_sync();
     }
@@ -318,11 +422,12 @@ struct Nemotron3Engine {
             rb_nem3_rmsnorm_bf16(d_H, lw.norm, d_norm, B, D, EPS);
             if (lw.type == 'M') {
                 int mi = mambaIdx[l];
+                size_t si = (size_t)mi * RING_SLOTS + curSlot[mi];
                 run_linear(lw.in_proj, d_norm, d_m_in, B, MAMBA_IN_DIM, D);
-                rb_nem3_mamba2_conv1d_silu(d_m_in, lw.conv_w, lw.conv_b, convStates[mi], d_m_xbc,
+                rb_nem3_mamba2_conv1d_silu(d_m_in, lw.conv_w, lw.conv_b, convRing[si], d_m_xbc,
                                            B, MAMBA_IN_DIM, MAMBA_D_INNER, MAMBA_CONV_DIM, MAMBA_CONV_K);
                 rb_nem3_mamba2_ssm_gated_norm(d_m_in, d_m_xbc, lw.A_log, lw.D, lw.dt_bias, lw.m_norm,
-                                              ssmStates[mi], d_m_ytmp, d_m_y,
+                                              ssmRing[si], d_m_ytmp, d_m_y,
                                               B, MAMBA_IN_DIM, MAMBA_H, MAMBA_P, MAMBA_N, MAMBA_G,
                                               DT_MIN, EPS);
                 run_linear(lw.out_proj, d_m_y, d_delta, B, D, MAMBA_D_INNER);
@@ -337,7 +442,6 @@ struct Nemotron3Engine {
                                              d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
                                              B, MOE_TOPK, MOE_L, MOE_I);
                 run_linear(lw.fc2, d_z_out, d_delta, B, D, MOE_L);
-                // Shared expert
                 run_linear(lw.sh_up, d_norm, d_sh_inter, B, MOE_SH_I, D);
                 rb_nem3_relu2_bf16(d_sh_inter, B * MOE_SH_I);
                 run_linear(lw.sh_dn, d_sh_inter, d_sh_out, B, D, MOE_SH_I);
@@ -361,6 +465,7 @@ struct Nemotron3Engine {
             return 0;
         }
         uint8_t* lastH = (uint8_t*)d_H + (size_t)(B - 1) * D * 2;
+        if (hasMtp) rb_nem3_memcpy_d2d(d_lastH, lastH, (size_t)D * 2);
         rb_nem3_rmsnorm_bf16(lastH, normFW, d_norm, 1, D, EPS);
         if (lmHead.kind == nem3_cache::KIND_FP8) {
             rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
@@ -371,6 +476,149 @@ struct Nemotron3Engine {
         int32_t out = 0;
         rb_nem3_memcpy_d2h(&out, d_outIds, sizeof(int32_t));
         return out;
+    }
+
+    // Speculative verify: runs B<=4 tokens, writes post-step Mamba states into alt ring slots,
+    // returns all B predicted next tokens. Call commit_verify(acceptedCount) to pointer-swap!
+    std::vector<int32_t> forward_verify(const std::vector<int32_t>& toks) {
+        uint32_t B = (uint32_t)toks.size();
+        rb_nem3_memcpy_h2d(d_ids, toks.data(), B * sizeof(int32_t));
+        rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
+
+        for (uint32_t l = 0; l < NLAYERS; ++l) {
+            const auto& lw = layers[l];
+            rb_nem3_rmsnorm_bf16(d_H, lw.norm, d_norm, B, D, EPS);
+            if (lw.type == 'M') {
+                int mi = mambaIdx[l];
+                uint32_t cs = curSlot[mi];
+                void* convOuts[4];
+                float* ssmOuts[4];
+                for (uint32_t t = 0; t < B; ++t) {
+                    uint32_t ns = (cs + 1 + t) % RING_SLOTS;
+                    convOuts[t] = convRing[(size_t)mi * RING_SLOTS + ns];
+                    ssmOuts[t]  = ssmRing[(size_t)mi * RING_SLOTS + ns];
+                }
+                run_linear(lw.in_proj, d_norm, d_m_in, B, MAMBA_IN_DIM, D);
+                rb_nem3_mamba2_conv1d_silu_roll(d_m_in, lw.conv_w, lw.conv_b,
+                                                convRing[(size_t)mi * RING_SLOTS + cs], convOuts, d_m_xbc,
+                                                B, MAMBA_IN_DIM, MAMBA_D_INNER, MAMBA_CONV_DIM, MAMBA_CONV_K);
+                rb_nem3_mamba2_ssm_gated_norm_roll(d_m_in, d_m_xbc, lw.A_log, lw.D, lw.dt_bias, lw.m_norm,
+                                                   ssmRing[(size_t)mi * RING_SLOTS + cs], ssmOuts,
+                                                   d_m_ytmp, d_m_y,
+                                                   B, MAMBA_IN_DIM, MAMBA_H, MAMBA_P, MAMBA_N, MAMBA_G,
+                                                   DT_MIN, EPS);
+                run_linear(lw.out_proj, d_m_y, d_delta, B, D, MAMBA_D_INNER);
+                rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+            } else if (lw.type == 'E') {
+                rb_nem3_router_topk(lw.gate_w, lw.gate_bias, d_norm, d_topk_ids, d_topk_wts,
+                                    B, MOE_E, D, MOE_TOPK, MOE_SCALE);
+                run_linear(lw.fc1, d_norm, d_z, B, MOE_L, D);
+                rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                           d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
+                rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                             d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                             B, MOE_TOPK, MOE_L, MOE_I);
+                run_linear(lw.fc2, d_z_out, d_delta, B, D, MOE_L);
+                run_linear(lw.sh_up, d_norm, d_sh_inter, B, MOE_SH_I, D);
+                rb_nem3_relu2_bf16(d_sh_inter, B * MOE_SH_I);
+                run_linear(lw.sh_dn, d_sh_inter, d_sh_out, B, D, MOE_SH_I);
+                rb_nem3_residual_add_bf16(d_delta, d_sh_out, B * D);
+                rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+            } else if (lw.type == '*') {
+                int ai = attnIdx[l];
+                run_linear(lw.q_proj, d_norm, d_q, B, D, D);
+                run_linear(lw.k_proj, d_norm, d_k, B, ATTN_HKV * ATTN_HD, D);
+                run_linear(lw.v_proj, d_norm, d_v, B, ATTN_HKV * ATTN_HD, D);
+                rb_nem3_kv_append_bf16(d_k, d_v, kCaches[ai], vCaches[ai], pos, B, ATTN_HKV, ATTN_HD);
+                rb_nem3_attn_nope_gqa_bf16(d_q, kCaches[ai], vCaches[ai], d_ao, pos, B, ATTN_HQ, ATTN_HKV, ATTN_HD);
+                run_linear(lw.o_proj, d_ao, d_delta, B, D, D);
+                rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+            }
+        }
+
+        rb_nem3_rmsnorm_bf16(d_H, normFW, d_norm, B, D, EPS);
+        if (lmHead.kind == nem3_cache::KIND_FP8) {
+            rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+        } else {
+            rb_nem3_lm_head_bf16_argmax(lmHead.w, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+        }
+        rb_nem3_sync();
+        std::vector<int32_t> preds(B, 0);
+        rb_nem3_memcpy_d2h(preds.data(), d_outIds, B * sizeof(int32_t));
+        return preds;
+    }
+
+    void commit_verify(uint32_t acceptedCount) {
+        // 0-copy pointer-swap commit!
+        for (uint32_t mi = 0; mi < numMamba; ++mi) {
+            curSlot[mi] = (curSlot[mi] + acceptedCount) % RING_SLOTS;
+        }
+        pos += acceptedCount;
+        if (hasMtp) {
+            uint8_t* accH = (uint8_t*)d_H + (size_t)(acceptedCount - 1) * D * 2;
+            rb_nem3_memcpy_d2d(d_lastH, accH, (size_t)D * 2);
+            mtpPos += acceptedCount;
+            if (mtpPos >= ctxCap - 4) mtpPos = 0;
+        }
+    }
+
+    // Native MTP drafter: drafts up to K tokens from (d_lastH, curTok)
+    std::vector<int32_t> draft_mtp(int32_t curTok, int K) {
+        if (!hasMtp || K <= 0 || mtpPos + (uint32_t)K >= ctxCap) return {};
+        std::vector<int32_t> drafts;
+        drafts.reserve(K);
+        const void* h_in = d_lastH;
+        int32_t tok = curTok;
+        for (int s = 0; s < K; ++s) {
+            rb_nem3_memcpy_h2d(d_ids, &tok, sizeof(int32_t));
+            rb_nem3_embed_bf16(embedW, d_ids, d_mtp_e, 1, D);
+            rb_nem3_rmsnorm_bf16(d_mtp_e, mtp.enorm, d_mtp_en, 1, D, EPS);
+            rb_nem3_rmsnorm_bf16(h_in, mtp.hnorm, d_mtp_hn, 1, D, EPS);
+            rb_nem3_concat_bf16(d_mtp_en, d_mtp_hn, d_mtp_eh, 1, D);
+            run_linear(mtp.eh_proj, d_mtp_eh, d_mtp_h, 1, D, 2 * D);
+
+            // mtp.layers.0: NoPE GQA
+            rb_nem3_rmsnorm_bf16(d_mtp_h, mtp.l0_norm, d_norm, 1, D, EPS);
+            run_linear(mtp.l0_q, d_norm, d_q, 1, D, D);
+            run_linear(mtp.l0_k, d_norm, d_k, 1, ATTN_HKV * ATTN_HD, D);
+            run_linear(mtp.l0_v, d_norm, d_v, 1, ATTN_HKV * ATTN_HD, D);
+            rb_nem3_kv_append_bf16(d_k, d_v, mtpKCache, mtpVCache, mtpPos + (uint32_t)s, 1, ATTN_HKV, ATTN_HD);
+            rb_nem3_attn_nope_gqa_bf16(d_q, mtpKCache, mtpVCache, d_ao, mtpPos + (uint32_t)s, 1, ATTN_HQ, ATTN_HKV, ATTN_HD);
+            run_linear(mtp.l0_o, d_ao, d_delta, 1, D, D);
+            rb_nem3_residual_add_bf16(d_mtp_h, d_delta, D);
+
+            // mtp.layers.1: LatentMoE (NVFP4 experts)
+            rb_nem3_rmsnorm_bf16(d_mtp_h, mtp.l1_norm, d_norm, 1, D, EPS);
+            rb_nem3_router_topk(mtp.l1_gate_w, mtp.l1_gate_bias, d_norm, d_topk_ids, d_topk_wts,
+                                1, MOE_E, D, MOE_TOPK, MOE_SCALE);
+            run_linear(mtp.l1_fc1, d_norm, d_z, 1, MOE_L, D);
+            rb_nem3_moe_up_relu2_nvfp4(mtp.l1_moe_up.w, mtp.l1_moe_up.s, mtp.l1_moe_up.s2,
+                                       d_z, d_topk_ids, d_moe_inter, 1, MOE_TOPK, MOE_I, MOE_L);
+            rb_nem3_moe_down_accum_nvfp4(mtp.l1_moe_dn.w, mtp.l1_moe_dn.s, mtp.l1_moe_dn.s2,
+                                         d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                         1, MOE_TOPK, MOE_L, MOE_I);
+            run_linear(mtp.l1_fc2, d_z_out, d_delta, 1, D, MOE_L);
+            run_linear(mtp.l1_sh_up, d_norm, d_sh_inter, 1, MOE_SH_I, D);
+            rb_nem3_relu2_bf16(d_sh_inter, MOE_SH_I);
+            run_linear(mtp.l1_sh_dn, d_sh_inter, d_sh_out, 1, D, MOE_SH_I);
+            rb_nem3_residual_add_bf16(d_delta, d_sh_out, D);
+            rb_nem3_residual_add_bf16(d_mtp_h, d_delta, D);
+
+            rb_nem3_rmsnorm_bf16(d_mtp_h, mtp.l1_fnorm, d_norm, 1, D, EPS);
+            if (lmHead.kind == nem3_cache::KIND_FP8) {
+                rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
+            } else {
+                rb_nem3_lm_head_bf16_argmax(lmHead.w, d_norm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
+            }
+            rb_nem3_sync();
+            int32_t dtok = 0;
+            rb_nem3_memcpy_d2h(&dtok, d_outIds, sizeof(int32_t));
+            drafts.push_back(dtok);
+            if (dtok == eosId) break;
+            h_in = d_mtp_h;
+            tok = dtok;
+        }
+        return drafts;
     }
 
     int32_t prefill(const std::vector<int32_t>& toks, double& ms_out) {
@@ -391,23 +639,29 @@ struct Nemotron3Engine {
         return prefill(toks, ms_out);
     }
 
-    // Stub for lfm2_ipc generic template (native MTP speculative decode plugs in here!)
-    std::vector<int32_t> draft_ngram(int32_t, int) const { return {}; }
-    std::vector<int32_t> forward_chunk_ex(const std::vector<int32_t>& toks, bool computeLastLogit, bool, bool) {
-        int32_t id = forward_chunk(toks, computeLastLogit);
-        return {id};
+    // Hooks for lfm2_ipc generic template -> plugs native MTP directly into IPC serving!
+    std::vector<int32_t> draft_ngram(int32_t curTok, int maxDraft) {
+        if (!hasMtp || draftK <= 0) return {};
+        return draft_mtp(curTok, std::min(draftK, maxDraft));
     }
-    void commit_conv_roll(const std::vector<int32_t>&) {}
+    std::vector<int32_t> forward_chunk_ex(const std::vector<int32_t>& toks, bool, bool, bool) {
+        return forward_verify(toks);
+    }
+    void commit_conv_roll(const std::vector<int32_t>& acceptedToks) {
+        commit_verify((uint32_t)acceptedToks.size());
+    }
 };
 
 int main(int argc, char** argv) {
-    std::string cachePath, tokPath, prompt, unixSock;
-    int benchN = 0, maxTokens = 128;
+    std::string cachePath, mtpPath, tokPath, prompt, unixSock;
+    int benchN = 0, maxTokens = 128, draftK = 2;
     uint32_t ctxCap = 8192;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--cache" || a == "--weights") && i + 1 < argc) cachePath = argv[++i];
+        else if (a == "--mtp" && i + 1 < argc) mtpPath = argv[++i];
+        else if (a == "--draft-k" && i + 1 < argc) draftK = atoi(argv[++i]);
         else if (a == "--tokenizer" && i + 1 < argc) tokPath = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--unix-sock" && i + 1 < argc) unixSock = argv[++i];
@@ -416,7 +670,7 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) ctxCap = (uint32_t)atoi(argv[++i]);
     }
     if (cachePath.empty()) {
-        fprintf(stderr, "Usage: runbare-nemotron3-cuda --cache <model.rbcache> [--tokenizer <tokenizer.json>] [--unix-sock <path> | --bench 512 | --prompt <text> --max-tokens 128] [--ctx 8192]\n");
+        fprintf(stderr, "Usage: runbare-nemotron3-cuda --cache <model.rbcache> [--mtp <mtp.rbcache> --draft-k 2] [--tokenizer <tokenizer.json>] [--unix-sock <path> | --bench 512 | --prompt <text> --max-tokens 128] [--ctx 8192]\n");
         return 1;
     }
 
@@ -426,6 +680,11 @@ int main(int argc, char** argv) {
     double t0 = now_ms();
     Nemotron3Engine engine;
     if (!engine.init(cachePath, ctxCap)) return 1;
+    if (!mtpPath.empty() && draftK > 0) {
+        if (!engine.init_mtp(mtpPath, draftK)) return 1;
+        fprintf(stderr, "[runbare-nemotron3-cuda] Loaded MTP sidecar %.2f GiB (draft_k=%d)\n",
+                (double)engine.mtpBytes / (1024.0 * 1024.0 * 1024.0), engine.draftK);
+    }
     double bootMs = now_ms() - t0;
     fprintf(stderr, "[runbare-nemotron3-cuda] Booted %.2f GiB cache on %s in %.1f ms (ctx=%u, M=%u, A=%u)\n",
             (double)engine.weightBytes / (1024.0 * 1024.0 * 1024.0),
@@ -476,20 +735,56 @@ int main(int argc, char** argv) {
         int32_t cur = engine.prefill(promptIds, pfMs);
         double td0 = now_ms();
         int gen = 0;
-        while (cur != Nemotron3Engine::eosId && gen < maxTokens) {
-            std::string piece = tok.decodeTokenBytes(cur, true);
+        uint64_t drafted = 0, accepted = 0;
+        auto emit = [&](int32_t tid) -> bool {
+            if (tid == Nemotron3Engine::eosId) return false;
+            std::string piece = tok.decodeTokenBytes(tid, true);
             fwrite(piece.data(), 1, piece.size(), stdout);
             fflush(stdout);
             gen++;
-            if (gen >= maxTokens) break;
-            cur = engine.forward_chunk({cur}, true);
+            return gen < maxTokens;
+        };
+        while (cur != Nemotron3Engine::eosId && gen < maxTokens) {
+            if (!emit(cur)) break;
+            auto draft = engine.draft_ngram(cur, std::min(3, maxTokens - gen));
+            if (draft.empty() || engine.pos + 1 + draft.size() >= engine.ctxCap) {
+                cur = engine.forward_chunk({cur}, true);
+            } else {
+                drafted += draft.size();
+                std::vector<int32_t> seq;
+                seq.reserve(1 + draft.size());
+                seq.push_back(cur);
+                seq.insert(seq.end(), draft.begin(), draft.end());
+                auto pred = engine.forward_verify(seq);
+                uint32_t accCnt = 1;
+                int32_t nextTok = pred[0];
+                for (size_t j = 0; j < draft.size(); ++j) {
+                    if (pred[j] == draft[j]) {
+                        accCnt++;
+                        accepted++;
+                        if (!emit(draft[j])) { nextTok = Nemotron3Engine::eosId; break; }
+                        nextTok = pred[j + 1];
+                    } else {
+                        nextTok = pred[j];
+                        break;
+                    }
+                }
+                engine.commit_verify(accCnt);
+                cur = nextTok;
+            }
         }
         double decMs = now_ms() - td0;
         printf("\n");
         int decGen = std::max(0, gen - 1);
-        fprintf(stderr, "[runbare-nemotron3-cuda] prompt=%zu (%.2f ms, %.1f tok/s) | decode=%d tok in %.2f ms (%.2f ms/tok, %.1f tok/s)\n",
+        fprintf(stderr, "[runbare-nemotron3-cuda] prompt=%zu (%.2f ms, %.1f tok/s) | decode=%d tok in %.2f ms (%.2f ms/tok, %.1f tok/s)",
                 promptIds.size(), pfMs, (double)promptIds.size() / std::max(pfMs * 1e-3, 1e-6),
                 gen, decMs, decGen > 0 ? decMs / decGen : 0.0, decGen > 0 ? (double)decGen / (decMs * 1e-3) : 0.0);
+        if (drafted > 0) {
+            fprintf(stderr, " | MTP accepted=%llu/%llu (%.1f%%)",
+                    (unsigned long long)accepted, (unsigned long long)drafted,
+                    100.0 * (double)accepted / (double)drafted);
+        }
+        fprintf(stderr, "\n");
     }
     return 0;
 }

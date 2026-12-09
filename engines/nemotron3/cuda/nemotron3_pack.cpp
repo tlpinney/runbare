@@ -11,9 +11,96 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+static inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// IEEE FP8 E4M3 (bias=7, no inf, max=448.0) encode/decode for non-negative block scales
+static inline uint8_t f32_to_fp8_e4m3_pos(float v) {
+    if (!(v > 0.0f)) return 0;
+    if (v >= 448.0f) return 0x7E; // max finite E4M3 = 448.0
+    if (v < 0.001953125f) return 0; // < 2^-9
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    int exp = (int)((u >> 23) & 0xFF) - 127;
+    uint32_t mant = u & 0x7FFFFF;
+    if (exp < -6) {
+        // subnormal: value = m / 512 (m in 0..7)
+        int m = (int)lrintf(v * 512.0f);
+        if (m < 0) m = 0;
+        if (m > 7) return (1 << 3); // smallest normal 2^-6
+        return (uint8_t)m;
+    }
+    int e4 = exp + 7;
+    int m3 = (int)((mant + (1u << 19)) >> 20);
+    if (m3 >= 8) { m3 = 0; e4 += 1; }
+    if (e4 >= 15 && m3 >= 7) return 0x7E;
+    if (e4 > 15) return 0x7E;
+    return (uint8_t)((e4 << 3) | (m3 & 7));
+}
+
+static inline float fp8_e4m3_to_f32_pos(uint8_t b) {
+    int e = (b >> 3) & 0xF;
+    int m = b & 0x7;
+    if (e == 0) return (float)m / 512.0f;
+    return ldexpf(1.0f + (float)m / 8.0f, e - 7);
+}
+
+static inline uint8_t f32_to_e2m1(float v) {
+    uint8_t sign = (v < 0.0f) ? 8 : 0;
+    float a = fabsf(v);
+    uint8_t code;
+    if (a < 0.25f) code = 0;
+    else if (a < 0.75f) code = 1;
+    else if (a < 1.25f) code = 2;
+    else if (a < 1.75f) code = 3;
+    else if (a < 2.50f) code = 4;
+    else if (a < 3.50f) code = 5;
+    else if (a < 5.00f) code = 6;
+    else code = 7;
+    return sign | code;
+}
+
+static void quantize_bf16_to_nvfp4(const uint16_t* src, uint64_t N, uint64_t K,
+                                   uint8_t* dst_w, uint8_t* dst_s, float& out_s2) {
+    float amax = 0.0f;
+    uint64_t total = N * K;
+    for (uint64_t i = 0; i < total; ++i) {
+        float a = fabsf(bf16_to_f32(src[i]));
+        if (a > amax) amax = a;
+    }
+    float s2 = std::max(amax / (6.0f * 448.0f), 1e-12f);
+    out_s2 = s2;
+    uint64_t nblk = total / 16;
+    for (uint64_t b = 0; b < nblk; ++b) {
+        const uint16_t* bp = src + b * 16;
+        float vals[16];
+        float bmax = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            vals[i] = bf16_to_f32(bp[i]);
+            float a = fabsf(vals[i]);
+            if (a > bmax) bmax = a;
+        }
+        uint8_t su8 = f32_to_fp8_e4m3_pos(bmax / (6.0f * s2));
+        dst_s[b] = su8;
+        float sc = fp8_e4m3_to_f32_pos(su8) * s2;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        uint8_t* wp = dst_w + b * 8;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t lo = f32_to_e2m1(vals[2 * i] * inv);
+            uint8_t hi = f32_to_e2m1(vals[2 * i + 1] * inv);
+            wp[i] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+}
 
 struct ShardTensor {
     int shard_idx = -1;
@@ -161,12 +248,18 @@ static bool pwrite_all(int fd, const void* buf, size_t len, uint64_t off) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: runbare-nemotron3-pack <hf_model_dir> <out.rbcache>\n");
+    bool packMtp = false;
+    int argOff = 1;
+    if (argc >= 2 && std::string(argv[1]) == "--pack-mtp") {
+        packMtp = true;
+        argOff = 2;
+    }
+    if (argc - argOff < 2) {
+        fprintf(stderr, "Usage: runbare-nemotron3-pack [--pack-mtp] <hf_model_dir> <out.rbcache>\n");
         return 1;
     }
-    std::string modelDir = argv[1];
-    std::string outPath  = argv[2];
+    std::string modelDir = argv[argOff];
+    std::string outPath  = argv[argOff + 1];
 
     const char* PATTERN = "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEM*EMEMEMEME";
     const uint32_t NUM_LAYERS = 88;
@@ -307,6 +400,101 @@ int main(int argc, char** argv) {
         cur_off = nem3_cache::align64(cur_off + e.s2_bytes);
         entries.push_back(e);
     };
+
+    if (packMtp) {
+        // Pack mtp.layers.0 (BF16) + mtp.layers.1 (quantizing 512 BF16 experts -> NVFP4, 5.6 GiB -> 1.4 GiB!)
+        add_raw("mtp.enorm",     "mtp.layers.0.enorm.weight",          nem3_cache::KIND_BF16);
+        add_raw("mtp.hnorm",     "mtp.layers.0.hnorm.weight",          nem3_cache::KIND_BF16);
+        add_raw("mtp.eh_proj",   "mtp.layers.0.eh_proj.weight",        nem3_cache::KIND_BF16);
+        add_raw("mtp.L0.norm",   "mtp.layers.0.norm.weight",           nem3_cache::KIND_BF16);
+        add_raw("mtp.L0.q_proj", "mtp.layers.0.mixer.q_proj.weight",   nem3_cache::KIND_BF16);
+        add_raw("mtp.L0.k_proj", "mtp.layers.0.mixer.k_proj.weight",   nem3_cache::KIND_BF16);
+        add_raw("mtp.L0.v_proj", "mtp.layers.0.mixer.v_proj.weight",   nem3_cache::KIND_BF16);
+        add_raw("mtp.L0.o_proj", "mtp.layers.0.mixer.o_proj.weight",   nem3_cache::KIND_BF16);
+        add_raw("mtp.L1.norm",   "mtp.layers.1.norm.weight",           nem3_cache::KIND_BF16);
+        add_raw("mtp.L1.fnorm",  "mtp.layers.1.final_layernorm.weight",nem3_cache::KIND_BF16);
+        add_raw("mtp.L1.gate_w", "mtp.layers.1.mixer.gate.weight",     nem3_cache::KIND_BF16);
+        add_raw("mtp.L1.gate_bias", "mtp.layers.1.mixer.gate.e_score_correction_bias", nem3_cache::KIND_F32);
+        add_raw("mtp.L1.fc1",    "mtp.layers.1.mixer.fc1_latent_proj.weight", nem3_cache::KIND_BF16);
+        add_raw("mtp.L1.fc2",    "mtp.layers.1.mixer.fc2_latent_proj.weight", nem3_cache::KIND_BF16);
+        add_raw("mtp.L1.sh_up",  "mtp.layers.1.mixer.shared_experts.up_proj.weight",   nem3_cache::KIND_BF16);
+        add_raw("mtp.L1.sh_dn",  "mtp.layers.1.mixer.shared_experts.down_proj.weight", nem3_cache::KIND_BF16);
+
+        // Reserve stacked NVFP4 slots for mtp.L1.moe_up [512, 2688, 512] and mtp.L1.moe_dn [512, 1024, 1344]
+        auto reserve_mtp_moe = [&](const char* name, uint64_t N, uint64_t K) -> nem3_cache::TensorEntry {
+            nem3_cache::TensorEntry e{};
+            strncpy(e.name, name, sizeof(e.name) - 1);
+            e.kind = nem3_cache::KIND_NVFP4;
+            e.scale = 1.0f;
+            e.data_offset  = cur_off; e.data_bytes  = NUM_EXPERTS * N * (K / 2); cur_off = nem3_cache::align64(cur_off + e.data_bytes);
+            e.scale_offset = cur_off; e.scale_bytes = NUM_EXPERTS * N * (K / 16); cur_off = nem3_cache::align64(cur_off + e.scale_bytes);
+            e.s2_offset    = cur_off; e.s2_bytes    = NUM_EXPERTS * sizeof(float); cur_off = nem3_cache::align64(cur_off + e.s2_bytes);
+            entries.push_back(e);
+            return e;
+        };
+        auto eUp = reserve_mtp_moe("mtp.L1.moe_up", 2688, 1024);
+        auto eDn = reserve_mtp_moe("mtp.L1.moe_dn", 1024, 2688);
+
+        uint64_t meta_bytes = sizeof(nem3_cache::FileHeader) + entries.size() * sizeof(nem3_cache::TensorEntry);
+        uint64_t data_base = nem3_cache::align4096(meta_bytes);
+        nem3_cache::FileHeader hdr{};
+        memcpy(hdr.magic, nem3_cache::MAGIC, 8);
+        hdr.version = nem3_cache::VERSION;
+        hdr.num_layers = 2;
+        hdr.hidden_size = 4096;
+        hdr.vocab_size = 131072;
+        hdr.num_entries = (uint32_t)entries.size();
+        hdr.data_base_offset = data_base;
+        hdr.data_total_bytes = cur_off;
+        strncpy(hdr.pattern, "*E", sizeof(hdr.pattern) - 1);
+
+        int ofd = open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (ofd < 0) { perror(outPath.c_str()); return 1; }
+        pwrite_all(ofd, &hdr, sizeof(hdr), 0);
+        pwrite_all(ofd, entries.data(), entries.size() * sizeof(nem3_cache::TensorEntry), sizeof(hdr));
+
+        std::vector<uint8_t> buf(64 * 1024 * 1024);
+        for (const auto& op : copies) {
+            const auto& st = tmap.at(op.key);
+            if (op.nbytes > buf.size()) buf.resize(op.nbytes);
+            pread_all(shards[st.shard_idx].fd, buf.data(), op.nbytes, st.file_off);
+            pwrite_all(ofd, buf.data(), op.nbytes, data_base + op.dst_off);
+        }
+
+        // Quantize 512 BF16 experts -> NVFP4 across 8 threads
+        auto quant_stack = [&](const char* proj, uint64_t N, uint64_t K, const nem3_cache::TensorEntry& ent) {
+            std::vector<float> s2_all(NUM_EXPERTS, 1.0f);
+            std::vector<std::thread> ths;
+            const int nT = 8;
+            for (int t = 0; t < nT; ++t) {
+                ths.emplace_back([&, t]() {
+                    std::vector<uint16_t> bf(N * K);
+                    std::vector<uint8_t> qw(N * (K / 2));
+                    std::vector<uint8_t> qs(N * (K / 16));
+                    for (uint32_t ex = (uint32_t)t; ex < NUM_EXPERTS; ex += nT) {
+                        char k[160];
+                        snprintf(k, sizeof(k), "mtp.layers.1.mixer.experts.%u.%s.weight", ex, proj);
+                        const auto& st = tmap.at(k);
+                        pread_all(shards[st.shard_idx].fd, bf.data(), st.nbytes, st.file_off);
+                        quantize_bf16_to_nvfp4(bf.data(), N, K, qw.data(), qs.data(), s2_all[ex]);
+                        pwrite_all(ofd, qw.data(), qw.size(), data_base + ent.data_offset + (uint64_t)ex * qw.size());
+                        pwrite_all(ofd, qs.data(), qs.size(), data_base + ent.scale_offset + (uint64_t)ex * qs.size());
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+            pwrite_all(ofd, s2_all.data(), s2_all.size() * sizeof(float), data_base + ent.s2_offset);
+        };
+        fprintf(stderr, "[pack-mtp] Quantizing 512 MTP experts (BF16 -> NVFP4)...\n");
+        quant_stack("up_proj",   2688, 1024, eUp);
+        quant_stack("down_proj", 1024, 2688, eDn);
+
+        close(ofd);
+        for (auto& sf : shards) if (sf.fd >= 0) close(sf.fd);
+        fprintf(stderr, "[pack-mtp] DONE! Wrote %.2f GiB to %s\n",
+                (double)(data_base + cur_off) / (1024.0 * 1024.0 * 1024.0), outPath.c_str());
+        return 0;
+    }
 
     add_raw("embed", "backbone.embeddings.weight", nem3_cache::KIND_BF16);
     add_raw("norm_f", "backbone.norm_f.weight", nem3_cache::KIND_BF16);

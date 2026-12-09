@@ -59,6 +59,24 @@ void rb_nem3_mamba2_ssm_gated_norm(
     uint32_t B, uint32_t total_in_dim, uint32_t H, uint32_t P, uint32_t N, uint32_t G,
     float dt_min, float eps);
 
+// Speculative verify variants: read initial state from src, write post-step state for each t=0..B-1
+// into dst_slots[t] (B <= 4), enabling 0-copy pointer-swap rollback!
+void rb_nem3_mamba2_conv1d_silu_roll(
+    const void* in_proj_bf16, const void* conv_w_bf16, const void* conv_b_bf16,
+    const void* conv_state_in, void* const* conv_state_out_slots, void* xbc_out_bf16,
+    uint32_t B, uint32_t total_in_dim, uint32_t d_inner, uint32_t conv_dim, uint32_t conv_k);
+
+void rb_nem3_mamba2_ssm_gated_norm_roll(
+    const void* in_proj_bf16, const void* xbc_bf16,
+    const void* A_log_bf16, const void* D_bf16, const void* dt_bias_bf16,
+    const void* norm_w_bf16, const float* ssm_state_in, float* const* ssm_state_out_slots,
+    void* y_tmp_f32, void* y_out_bf16,
+    uint32_t B, uint32_t total_in_dim, uint32_t H, uint32_t P, uint32_t N, uint32_t G,
+    float dt_min, float eps);
+
+// Concat two [B, D] BF16 tensors into [B, 2*D] BF16 for MTP eh_proj
+void rb_nem3_concat_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, uint32_t B, uint32_t D);
+
 // NoPE GQA Attention (Hq=32, Hkv=2, Hd=128, no RoPE)
 void rb_nem3_kv_append_bf16(
     const void* k_in_bf16, const void* v_in_bf16,
