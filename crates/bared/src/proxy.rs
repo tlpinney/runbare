@@ -56,6 +56,7 @@ pub fn openai_router(state: ProxyState) -> Router {
         .route("/v1/lease", post(scheduler::post_lease))
         .route("/v1/lease/{id}", delete(scheduler::delete_lease))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/embeddings", post(embeddings))
         .route("/v1/messages", post(anthropic::messages))
         .route(
             "/v1/audio/transcriptions",
@@ -204,7 +205,7 @@ pub(crate) async fn ensure_vm_running(
     };
     match state.supervisor.run(&req).await {
         Ok(vm) => {
-            if let Err(e) = wait_for_tcp(&vm.endpoint, Duration::from_secs(10)).await {
+            if let Err(e) = wait_for_tcp(&vm.endpoint, Duration::from_secs(30)).await {
                 warn!(model = %resolved_model, error = %e, "shim did not become ready in time");
                 return Err((
                     StatusCode::BAD_GATEWAY,
@@ -371,10 +372,34 @@ async fn chat_completions(
 
     let started = Instant::now();
 
-    // Find running VM, or auto-boot (scale-to-zero) if pulled in local CAS
+    // Find running VM, or auto-boot (scale-to-zero) if pulled in local CAS.
+    // If the model isn't installed natively in runbare, transparently fall back
+    // to a managed `llm_compat` service (e.g. Ollama) if one is configured.
     let boot_started = Instant::now();
     let vm = match ensure_vm_running(&state, &resolved_model).await {
         Ok(vm) => vm,
+        Err((StatusCode::NOT_FOUND, msg)) => {
+            if let Some((svc_name, base_url)) = state.services.llm_compat_upstream() {
+                info!(
+                    model = %model,
+                    fallback = %svc_name,
+                    "model not native in runbare; forwarding /v1/chat/completions to llm_compat fallback"
+                );
+                return forward_to_llm_compat(
+                    &state,
+                    &headers,
+                    &base_url,
+                    "/v1/chat/completions",
+                    payload,
+                    &svc_name,
+                    &model,
+                    started,
+                    Some(permit),
+                )
+                .await;
+            }
+            return (StatusCode::NOT_FOUND, Json(ErrorResponse { error: msg })).into_response();
+        }
         Err((status, msg)) => {
             return (status, Json(ErrorResponse { error: msg })).into_response();
         }
@@ -453,6 +478,107 @@ async fn chat_completions(
         .header("content-type", content_type)
         .body(body)
         .unwrap()
+}
+
+/// Forward an OpenAI-compatible request (`/v1/chat/completions` or `/v1/embeddings`)
+/// to a managed `llm_compat` service (e.g. Ollama), preserving streaming and
+/// unified telemetry in `bared`.
+#[allow(clippy::too_many_arguments)]
+async fn forward_to_llm_compat(
+    state: &ProxyState,
+    headers: &HeaderMap,
+    base_url: &str,
+    path: &str,
+    payload: Value,
+    svc_name: &str,
+    model: &str,
+    started: Instant,
+    permit: Option<SchedulerPermit>,
+) -> Response {
+    let upstream_url = format!("{base_url}{path}");
+    let mut req = state.http.post(&upstream_url).json(&payload);
+    if let Some(auth) = headers.get("authorization") {
+        req = req.header("authorization", auth);
+    }
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: format!("fallback service '{svc_name}' unreachable: {e}"),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let content_type = upstream
+        .headers()
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "application/json".parse().unwrap());
+    let is_sse = content_type
+        .to_str()
+        .unwrap_or("")
+        .to_lowercase()
+        .contains("text/event-stream");
+    let inner = upstream
+        .bytes_stream()
+        .map_err(|e| std::io::Error::other(e.to_string()));
+    let metered = MeteredStream::new(
+        inner,
+        state.metrics.clone(),
+        format!("fallback:{svc_name}"),
+        model.to_string(),
+        status.as_u16(),
+        0.0,
+        started,
+        is_sse,
+        permit,
+    );
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .body(Body::from_stream(metered))
+        .unwrap()
+}
+
+/// OpenAI-compatible `POST /v1/embeddings` — routes to a managed `llm_compat`
+/// service (e.g. Ollama `nomic-embed-text`) when configured.
+async fn embeddings(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let model = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let Some((svc_name, base_url)) = state.services.llm_compat_upstream() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(ErrorResponse {
+                error: "no embeddings backend or llm_compat fallback service configured".into(),
+            }),
+        )
+            .into_response();
+    };
+    let started = Instant::now();
+    forward_to_llm_compat(
+        &state,
+        &headers,
+        &base_url,
+        "/v1/embeddings",
+        payload,
+        &svc_name,
+        &model,
+        started,
+        None,
+    )
+    .await
 }
 
 /// Observes streamed SSE or JSON chunks passing through the proxy to record

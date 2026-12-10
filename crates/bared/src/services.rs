@@ -391,6 +391,16 @@ impl ServiceManager {
         set
     }
 
+    /// Return `(name, base_url)` for the first configured `llm_compat` managed
+    /// service (e.g. Ollama), used as a transparent fallback when a requested
+    /// model is not installed natively in `bared`.
+    pub fn llm_compat_upstream(&self) -> Option<(String, String)> {
+        self.services
+            .iter()
+            .find(|s| s.spec.kind == "llm_compat")
+            .map(|s| (s.spec.name.clone(), format!("http://{}", s.spec.listen)))
+    }
+
     #[allow(dead_code)]
     pub async fn stop_all(&self) {
         for svc in self.services.iter() {
