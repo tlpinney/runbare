@@ -24,6 +24,7 @@ use tracing::{info, warn};
 use crate::anthropic;
 use crate::dashboard;
 use crate::metrics::{MetricsRegistry, render_prometheus};
+use crate::ollama;
 use crate::scheduler::{self, Scheduler, SchedulerPermit, WorkloadMode};
 use crate::services::ServiceManager;
 use crate::supervisor::ShimSupervisor;
@@ -63,12 +64,22 @@ pub fn openai_router(state: ProxyState) -> Router {
             post(crate::audio_proxy::transcriptions)
                 .layer(axum::extract::DefaultBodyLimit::max(crate::audio_proxy::MAX_UPLOAD_BYTES)),
         )
+        // Ollama drop-in API compatibility (`/api/*`)
+        .route("/api/tags", get(ollama::tags))
+        .route("/api/ps", get(ollama::ps))
+        .route("/api/version", get(ollama::version))
+        .route("/api/show", post(ollama::show))
+        .route("/api/chat", post(ollama::chat))
+        .route("/api/generate", post(ollama::generate))
+        .route("/api/embed", post(ollama::embed))
+        .route("/api/embeddings", post(ollama::embeddings_legacy))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_http_auth,
         ));
 
     Router::new()
+        .route("/", get(ollama::root_health))
         .route("/ui", get(dashboard::get_ui))
         .route("/metrics", get(prometheus_metrics))
         .merge(v1_routes)
@@ -484,7 +495,7 @@ async fn chat_completions(
 /// to a managed `llm_compat` service (e.g. Ollama), preserving streaming and
 /// unified telemetry in `bared`.
 #[allow(clippy::too_many_arguments)]
-async fn forward_to_llm_compat(
+pub(crate) async fn forward_to_llm_compat(
     state: &ProxyState,
     headers: &HeaderMap,
     base_url: &str,

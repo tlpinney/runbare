@@ -3,6 +3,7 @@ mod audio_proxy;
 mod dashboard;
 mod engine_ipc;
 mod metrics;
+mod ollama;
 mod proxy;
 mod scheduler;
 mod services;
