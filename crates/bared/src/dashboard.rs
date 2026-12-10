@@ -59,9 +59,31 @@ struct CachedNet {
     stats: NetStats,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HostProcess {
+    pub pid: u32,
+    pub user: String,
+    pub name: String,
+    pub rss_bytes: u64,
+    pub cpu_pct: f64,
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TopProcs {
+    pub by_mem: Vec<HostProcess>,
+    pub by_cpu: Vec<HostProcess>,
+}
+
+struct CachedTopProcs {
+    sampled_at: Instant,
+    procs: TopProcs,
+}
+
 static GPU_CACHE: OnceLock<Mutex<Option<CachedGpu>>> = OnceLock::new();
 static CPU_CACHE: OnceLock<Mutex<Option<CachedCpu>>> = OnceLock::new();
 static NET_CACHE: OnceLock<Mutex<Option<CachedNet>>> = OnceLock::new();
+static TOP_PROCS_CACHE: OnceLock<Mutex<Option<CachedTopProcs>>> = OnceLock::new();
 
 pub fn sample_gpu_cached() -> Option<GpuStats> {
     let lock = GPU_CACHE.get_or_init(|| Mutex::new(None));
@@ -473,6 +495,74 @@ fn sample_net_cached() -> Option<NetStats> {
     Some(stats)
 }
 
+fn parse_ps_top_procs(raw: &str) -> TopProcs {
+    let mut all: Vec<HostProcess> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(user) = parts.next() else { continue };
+        let Some(rss_kib) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(cpu_pct) = parts.next().and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
+        };
+        let name: String = parts.collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            continue;
+        }
+        all.push(HostProcess {
+            pid,
+            user: user.to_string(),
+            name,
+            rss_bytes: rss_kib.saturating_mul(1024),
+            cpu_pct,
+            managed: false,
+        });
+    }
+    let mut by_mem = all.clone();
+    by_mem.sort_by(|a, b| b.rss_bytes.cmp(&a.rss_bytes));
+    by_mem.truncate(10);
+
+    let mut by_cpu = all;
+    by_cpu.sort_by(|a, b| {
+        b.cpu_pct
+            .partial_cmp(&a.cpu_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    by_cpu.truncate(10);
+
+    TopProcs { by_mem, by_cpu }
+}
+
+fn sample_top_procs_cached() -> TopProcs {
+    let lock = TOP_PROCS_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap();
+    if let Some(c) = guard.as_ref()
+        && c.sampled_at.elapsed() < Duration::from_secs(2)
+    {
+        return c.procs.clone();
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-eo", "pid=,user=,rss=,pcpu=,comm="])
+        .output();
+    let procs = match out {
+        Ok(o) if o.status.success() => parse_ps_top_procs(&String::from_utf8_lossy(&o.stdout)),
+        _ => TopProcs::default(),
+    };
+    *guard = Some(CachedTopProcs {
+        sampled_at: Instant::now(),
+        procs: procs.clone(),
+    });
+    procs
+}
+
 pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoResponse {
     let vms = state.supervisor.list().await;
     let mut managed_pids: std::collections::HashSet<u32> =
@@ -487,20 +577,28 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
     );
     let scheduler = state.scheduler.status();
     let traces = state.metrics.traces(None, 15);
-    let (mut gpu, host_uptime_secs, cpu_pct, net) = tokio::task::spawn_blocking(|| {
-        (
-            sample_gpu_cached(),
-            sample_host_uptime_secs(),
-            sample_cpu_pct_cached(),
-            sample_net_cached(),
-        )
-    })
-    .await
-    .unwrap_or((None, None, None, None));
+    let (mut gpu, host_uptime_secs, cpu_pct, net, mut top_procs) =
+        tokio::task::spawn_blocking(|| {
+            (
+                sample_gpu_cached(),
+                sample_host_uptime_secs(),
+                sample_cpu_pct_cached(),
+                sample_net_cached(),
+                sample_top_procs_cached(),
+            )
+        })
+        .await
+        .unwrap_or((None, None, None, None, TopProcs::default()));
     if let Some(ref mut g) = gpu {
         for p in &mut g.processes {
             p.managed = managed_pids.contains(&p.pid);
         }
+    }
+    for p in &mut top_procs.by_mem {
+        p.managed = managed_pids.contains(&p.pid);
+    }
+    for p in &mut top_procs.by_cpu {
+        p.managed = managed_pids.contains(&p.pid);
     }
 
     Json(serde_json::json!({
@@ -510,6 +608,7 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
         "gpu": gpu,
         "cpu_pct": cpu_pct,
         "net": net,
+        "top_procs": top_procs,
         "host_uptime_secs": host_uptime_secs,
         "traces": traces,
     }))

@@ -194,6 +194,23 @@
       </div>
     </div>
 
+    <!-- Top Host Processes (Top 10 Memory / Top 10 CPU) -->
+    <div class="card">
+      <div class="card-title">
+        <span>Top Host Processes</span>
+        <span style="display:flex;gap:6px">
+          <button id="btn-top-mem" onclick="setTopProcMode('mem')" class="tag mono" style="cursor:pointer;border:1px solid var(--accent);color:var(--accent);background:transparent">Top 10 Memory</button>
+          <button id="btn-top-cpu" onclick="setTopProcMode('cpu')" class="tag mono" style="cursor:pointer;border:1px solid var(--border);color:var(--muted);background:transparent">Top 10 CPU</button>
+        </span>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th class="hide-sm">PID</th><th>User</th><th>Source</th><th>Process</th><th class="nowrap">Memory</th><th class="nowrap">CPU %</th></tr></thead>
+          <tbody id="top-proc-rows"><tr><td colspan="6" class="muted">Loading host processes…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Recent Requests -->
     <div class="card">
       <div class="card-title"><span>Recent Requests</span><span class="muted mono"><a href="/metrics" style="color:var(--accent);text-decoration:none">/metrics (Prometheus)</a></span></div>
@@ -224,6 +241,37 @@
     const cpuHist = Array(HIST_LEN).fill(0);
     const netRxHist = Array(HIST_LEN).fill(0);
     const netTxHist = Array(HIST_LEN).fill(0);
+    let topProcMode = 'mem';
+    let lastTopProcs = { by_mem: [], by_cpu: [] };
+    const fmtMemAuto = b => b >= (1024 ** 3) ? `${(b / (1024 ** 3)).toFixed(2)} GiB` : `${(b / (1024 ** 2)).toFixed(0)} MiB`;
+
+    function renderTopProcs() {
+      const list = topProcMode === 'cpu' ? (lastTopProcs.by_cpu || []) : (lastTopProcs.by_mem || []);
+      const bMem = document.getElementById('btn-top-mem');
+      const bCpu = document.getElementById('btn-top-cpu');
+      if (bMem && bCpu) {
+        bMem.style.borderColor = topProcMode === 'mem' ? 'var(--accent)' : 'var(--border)';
+        bMem.style.color = topProcMode === 'mem' ? 'var(--accent)' : 'var(--muted)';
+        bCpu.style.borderColor = topProcMode === 'cpu' ? 'var(--accent)' : 'var(--border)';
+        bCpu.style.color = topProcMode === 'cpu' ? 'var(--accent)' : 'var(--muted)';
+      }
+      document.getElementById('top-proc-rows').innerHTML = list.length
+        ? list.map(p => {
+            const badge = p.managed
+              ? '<span class="tag mono" style="color:var(--accent);border-color:var(--accent)">runbare</span>'
+              : '<span class="tag mono" style="color:var(--muted)">external</span>';
+            return `<tr>
+              <td class="mono muted hide-sm">${p.pid}</td>
+              <td class="mono nowrap">${esc(p.user || '—')}</td>
+              <td class="nowrap">${badge}</td>
+              <td class="mono proc-name" title="${esc(p.name)}">${esc(p.name)}</td>
+              <td class="mono nowrap">${fmtMemAuto(p.rss_bytes || 0)}</td>
+              <td class="mono nowrap">${(p.cpu_pct || 0).toFixed(1)}%</td>
+            </tr>`;
+          }).join('')
+        : '<tr><td colspan="6" class="muted">No processes reported</td></tr>';
+    }
+    function setTopProcMode(mode) { topProcMode = mode; renderTopProcs(); }
 
     function renderAreaChart(svgId, series, maxVal, colorVar, gradId) {
       const svg = document.getElementById(svgId);
@@ -432,6 +480,10 @@
               </tr>`;
             }).join('')
           : '<tr><td colspan="6" class="muted">No active GPU compute processes reported</td></tr>';
+
+        // Top Host Processes (Memory / CPU)
+        lastTopProcs = d.top_procs || { by_mem: [], by_cpu: [] };
+        renderTopProcs();
 
         // Traces
         const traces = (d.traces || []).slice().reverse();
