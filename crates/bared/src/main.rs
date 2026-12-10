@@ -36,7 +36,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tracing::{info, warn};
 
 use crate::metrics::MetricsRegistry;
-use crate::proxy::{ProxyState, evict_idle_for_capacity, openai_router};
+use crate::proxy::{ProxyState, ensure_memory_available, evict_idle_for_capacity, openai_router};
 use crate::scheduler::Scheduler;
 use crate::services::ServiceManager;
 use crate::supervisor::ShimSupervisor;
@@ -508,6 +508,11 @@ async fn list_vms(State(s): State<AppState>) -> impl IntoResponse {
 
 async fn run_vm(State(s): State<AppState>, Json(req): Json<RunRequest>) -> Response {
     evict_idle_for_capacity(&s.supervisor, &s.metrics, s.max_loaded_models, &req.reference).await;
+    if let Err(msg) =
+        ensure_memory_available(&s.supervisor, &s.metrics, &s.store, &req.reference).await
+    {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, msg);
+    }
     match s.supervisor.run(&req).await {
         Ok(vm) => {
             s.metrics.touch_vm(&vm.id);

@@ -472,6 +472,37 @@ fn sample_host() -> HostStats {
     }
 }
 
+/// Read currently available host memory in bytes (`MemAvailable` on Linux,
+/// `total - used` on macOS). Returns `None` if host memory cannot be queried.
+pub(crate) fn read_available_mem_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let stats = sample_host();
+        if stats.total_mem_bytes > 0 {
+            Some(stats.total_mem_bytes.saturating_sub(stats.used_mem_bytes))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn parse_macos_used_mem() -> Option<u64> {
     let out = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;

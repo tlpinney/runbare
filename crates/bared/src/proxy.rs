@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use bare_spec::{ErrorResponse, Platform, RequestTrace, RunRequest, VmInstance, VmStatus, resolve_alias};
+use bare_spec::{ErrorResponse, Platform, RequestTrace, RunRequest, VmInstance, VmStatus, resolve_alias, roles};
 use bare_store::Store;
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 use crate::anthropic;
 use crate::dashboard;
-use crate::metrics::{MetricsRegistry, render_prometheus};
+use crate::metrics::{MetricsRegistry, read_available_mem_bytes, render_prometheus};
 use crate::ollama;
 use crate::scheduler::{self, Scheduler, SchedulerPermit, WorkloadMode};
 use crate::services::ServiceManager;
@@ -208,6 +208,13 @@ pub(crate) async fn ensure_vm_running(
     )
     .await;
 
+    if let Err(msg) =
+        ensure_memory_available(&state.supervisor, &state.metrics, &state.store, resolved_model)
+            .await
+    {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
+    }
+
     info!(model = %resolved_model, "scale-to-zero: auto-booting VM shim for model");
     let req = RunRequest {
         reference: resolved_model.to_string(),
@@ -280,6 +287,144 @@ pub(crate) async fn evict_idle_for_capacity(
             Err(e) => warn!(vm_id = %vm_id, error = %e, "failed to evict idle VM"),
         }
     }
+}
+
+const DEFAULT_MEM_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+
+fn mem_headroom_bytes() -> u64 {
+    std::env::var("BARE_MEM_HEADROOM_GIB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&g| g >= 0.0)
+        .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64)
+        .unwrap_or(DEFAULT_MEM_HEADROOM_BYTES)
+}
+
+/// Estimate total weight bytes needed to load `reference`.
+/// Sums WEIGHTS + SPECULATOR + PLE manifest layers, and for small JSON-manifest
+/// blobs (e.g. multi-file image/diffusion manifests pointing to external `.safetensors`),
+/// sums the on-disk file sizes of referenced weight paths (`mmdit`, `te`, `vae`, `weights`).
+pub(crate) fn estimate_model_mem_bytes(store: &Store, reference: &str) -> Option<u64> {
+    let (_rec, manifest, _cfg) = store.load_manifest_and_config(reference).ok()?;
+    let mut total: u64 = 0;
+
+    if let Some(w) = manifest.layer_by_role(roles::WEIGHTS) {
+        let mut added_from_json = false;
+        if w.size > 0 && w.size < 65_536 {
+            if let Ok(path) = store.blob_path(&w.digest) {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Some(sz) = parse_json_manifest_weights_bytes(&raw) {
+                        total = total.saturating_add(sz);
+                        added_from_json = true;
+                    }
+                }
+            }
+        }
+        if !added_from_json {
+            total = total.saturating_add(w.size);
+        }
+    }
+    if let Some(s) = manifest.layer_by_role(roles::SPECULATOR) {
+        total = total.saturating_add(s.size);
+    }
+    if let Some(p) = manifest.layer_by_role(roles::PLE) {
+        total = total.saturating_add(p.size);
+    }
+    Some(total)
+}
+
+fn parse_json_manifest_weights_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let obj: Value = serde_json::from_str(trimmed).ok()?;
+    let map = obj.as_object()?;
+    let mut sum: u64 = 0;
+    let mut found_any = false;
+    for key in ["mmdit", "te", "vae", "weights", "model", "mmproj"] {
+        if let Some(p) = map.get(key).and_then(|v| v.as_str()) {
+            if let Ok(meta) = std::fs::metadata(p) {
+                if meta.is_file() {
+                    sum = sum.saturating_add(meta.len());
+                    found_any = true;
+                }
+            }
+        }
+    }
+    found_any.then_some(sum)
+}
+
+/// Pre-flight host memory guard before spawning a model shim.
+/// Checks available host RAM (`MemAvailable` on Linux) against the model's weight size +
+/// safety headroom (default 4 GiB, override via `BARE_MEM_HEADROOM_GIB`). If memory is
+/// tight, evicts idle `bared`-managed VMs in LRU order first; if still insufficient
+/// (e.g. an external process is holding unified memory), returns an error so the caller
+/// responds with `503 Service Unavailable` instead of risking the OOM killer.
+pub(crate) async fn ensure_memory_available(
+    supervisor: &ShimSupervisor,
+    metrics: &MetricsRegistry,
+    store: &Store,
+    incoming_model: &str,
+) -> Result<(), String> {
+    if std::env::var("BARE_DISABLE_MEM_GUARD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    let Some(weight_bytes) = estimate_model_mem_bytes(store, incoming_model) else {
+        return Ok(());
+    };
+    let headroom = mem_headroom_bytes();
+    let required = weight_bytes.saturating_add(headroom);
+
+    let Some(mut avail) = read_available_mem_bytes() else {
+        return Ok(());
+    };
+    if avail >= required {
+        return Ok(());
+    }
+
+    // Try evicting idle managed VMs (LRU) to free memory before rejecting.
+    let vms = supervisor.list().await;
+    let candidates = metrics.lru_idle_vms(&vms);
+    for vm_id in candidates {
+        info!(
+            vm_id = %vm_id,
+            incoming_model = %incoming_model,
+            avail_gib = format_args!("{:.2}", avail as f64 / 1073741824.0),
+            required_gib = format_args!("{:.2}", required as f64 / 1073741824.0),
+            "memory guard: evicting idle VM to reclaim host memory"
+        );
+        if let Err(e) = supervisor.stop(&vm_id).await {
+            warn!(vm_id = %vm_id, error = %e, "memory guard: failed to evict idle VM");
+            continue;
+        }
+        // Give the OS a brief moment to reclaim exited process pages.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some(now_avail) = read_available_mem_bytes() {
+            avail = now_avail;
+            if avail >= required {
+                return Ok(());
+            }
+        }
+    }
+
+    let avail_gib = avail as f64 / 1073741824.0;
+    let req_gib = required as f64 / 1073741824.0;
+    let wt_gib = weight_bytes as f64 / 1073741824.0;
+    let hr_gib = headroom as f64 / 1073741824.0;
+    warn!(
+        model = %incoming_model,
+        avail_gib = format_args!("{avail_gib:.2}"),
+        required_gib = format_args!("{req_gib:.2}"),
+        "memory guard rejected model load to prevent OOM"
+    );
+    Err(format!(
+        "insufficient host memory to load '{incoming_model}': {avail_gib:.2} GiB available, need {req_gib:.2} GiB (weights {wt_gib:.2} GiB + {hr_gib:.2} GiB headroom)"
+    ))
 }
 
 async fn list_models(
@@ -1048,5 +1193,35 @@ async fn wait_for_tcp(endpoint: &str, timeout: Duration) -> anyhow::Result<()> {
             anyhow::bail!("timed out waiting for {addr}");
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_manifest_weight_sum_counts_referenced_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "bared_mem_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let f1 = dir.join("mmdit.safetensors");
+        let f2 = dir.join("vae.safetensors");
+        std::fs::write(&f1, vec![0u8; 4096]).unwrap();
+        std::fs::write(&f2, vec![0u8; 1024]).unwrap();
+
+        let js = json!({
+            "mmdit": f1.to_string_lossy(),
+            "vae": f2.to_string_lossy(),
+            "tok": dir.to_string_lossy(),
+        })
+        .to_string();
+
+        assert_eq!(parse_json_manifest_weights_bytes(&js), Some(5120));
+        assert_eq!(parse_json_manifest_weights_bytes("not json"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
