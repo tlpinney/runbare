@@ -25,6 +25,7 @@ use crate::anthropic;
 use crate::dashboard;
 use crate::metrics::{MetricsRegistry, render_prometheus};
 use crate::scheduler::{self, Scheduler, SchedulerPermit, WorkloadMode};
+use crate::services::ServiceManager;
 use crate::supervisor::ShimSupervisor;
 
 #[derive(Clone)]
@@ -33,6 +34,7 @@ pub struct ProxyState {
     pub supervisor: Arc<ShimSupervisor>,
     pub metrics: MetricsRegistry,
     pub scheduler: Scheduler,
+    pub services: ServiceManager,
     pub openai_listen: Option<String>,
     pub max_loaded_models: Option<usize>,
     pub http: Client,

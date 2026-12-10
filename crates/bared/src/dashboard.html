@@ -129,6 +129,15 @@
             <tbody id="vm-rows"><tr><td colspan="6" class="muted">No loaded VMs (scale-to-zero)</td></tr></tbody>
           </table>
         </div>
+        <div id="svc-section" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+          <div class="card-title" style="margin-bottom:8px"><span>Managed Services</span><span id="svc-count" class="mono">0</span></div>
+          <div style="overflow-x:auto">
+            <table>
+              <thead><tr><th>Service</th><th>Kind</th><th>Owner</th><th>Listen</th><th>State</th><th>Reqs</th></tr></thead>
+              <tbody id="svc-rows"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -303,6 +312,27 @@
               <td class="mono">${(v.totalTokens ?? 0).toLocaleString()}</td>
             </tr>`).join('')
           : '<tr><td colspan="6" class="muted">No loaded VMs (scale-to-zero)</td></tr>';
+
+        // Managed Services
+        const svcs = d.services || [];
+        const svcSec = document.getElementById('svc-section');
+        if (svcs.length) {
+          svcSec.style.display = 'block';
+          document.getElementById('svc-count').textContent = `${svcs.length}`;
+          document.getElementById('svc-rows').innerHTML = svcs.map(s => {
+            const stTag = s.state === 'scaled_to_zero' ? '0 GPU (standby)' : s.idleSecs != null ? `${s.state} (${s.idleSecs}s)` : s.state;
+            return `<tr>
+              <td class="mono">${esc(s.name)}</td>
+              <td><span class="tag mono">${esc(s.kind)}</span></td>
+              <td class="mono">${esc(s.owner ?? '—')}</td>
+              <td class="mono">${esc(s.listen)}</td>
+              <td><span class="tag mono">${esc(stTag)}</span></td>
+              <td class="mono">${(s.requestsTotal ?? 0).toLocaleString()}</td>
+            </tr>`;
+          }).join('');
+        } else {
+          svcSec.style.display = 'none';
+        }
 
         // Scheduler
         document.getElementById('sched-idle').textContent = `chat idle ${sc.streaming_idle_secs}s`;

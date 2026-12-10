@@ -250,8 +250,10 @@ fn sample_host_uptime_secs() -> Option<u64> {
 
 pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoResponse {
     let vms = state.supervisor.list().await;
-    let managed_pids: std::collections::HashSet<u32> =
+    let mut managed_pids: std::collections::HashSet<u32> =
         vms.iter().filter_map(|v| v.pid).collect();
+    managed_pids.extend(state.services.managed_pids().await);
+    let services = state.services.snapshots().await;
     let stats = state.metrics.snapshot(
         vms,
         env!("CARGO_PKG_VERSION").into(),
@@ -274,6 +276,7 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
     Json(serde_json::json!({
         "stats": stats,
         "scheduler": scheduler,
+        "services": services,
         "gpu": gpu,
         "host_uptime_secs": host_uptime_secs,
         "traces": traces,

@@ -5,6 +5,7 @@ mod engine_ipc;
 mod metrics;
 mod proxy;
 mod scheduler;
+mod services;
 mod supervisor;
 mod telemetry;
 
@@ -36,6 +37,7 @@ use tracing::{info, warn};
 use crate::metrics::MetricsRegistry;
 use crate::proxy::{ProxyState, evict_idle_for_capacity, openai_router};
 use crate::scheduler::Scheduler;
+use crate::services::ServiceManager;
 use crate::supervisor::ShimSupervisor;
 use crate::telemetry::TelemetryStore;
 
@@ -94,6 +96,10 @@ struct Args {
     /// Optional users.toml mapping API keys to usernames/roles (defaults to /etc/runbare/users.toml if present)
     #[arg(long)]
     users_file: Option<PathBuf>,
+
+    /// Optional services.json for managed non-LLM GPU services (defaults to /etc/runbare/services.json if present)
+    #[arg(long)]
+    services_file: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -298,12 +304,16 @@ async fn main() -> Result<()> {
         "bared control API listening"
     );
 
+    let services = ServiceManager::load_optional(args.services_file.as_deref(), &data_dir)?;
+    services.start_all(metrics.clone(), scheduler.clone());
+
     if let Some(addr) = openai_listen {
         let proxy_state = ProxyState {
             store: Arc::clone(&store),
             supervisor: Arc::clone(&supervisor),
             metrics: metrics.clone(),
             scheduler: scheduler.clone(),
+            services: services.clone(),
             openai_listen: Some(addr.clone()),
             max_loaded_models,
             http: reqwest::Client::new(),
