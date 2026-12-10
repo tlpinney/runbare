@@ -284,6 +284,7 @@ impl ShimSupervisor {
             }
             "nomic_bert" | "nomic_embed" | "embed" => Some("bare-shim-embed"),
             "glm_ocr" | "glmocr" => Some("bare-shim-glmocr"),
+            "qwen_image" | "qwen_image_edit" => Some("bare-shim-qwen-image"),
             "lfm2_moe" => Some("runbare-lfm2-moe-cuda"),
             "lfm3" => Some("runbare-lfm3"),
             "nemotron3" => Some("runbare-nemotron3-cuda"),
@@ -419,6 +420,18 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         } else {
             "0"
         });
+    } else if fname.contains("bare-shim-qwen-image") {
+        cmd.arg("--port")
+            .arg(spec.listen_port.to_string())
+            .arg("--model")
+            .arg(&spec.weights_path)
+            .arg("--model-id")
+            .arg(
+                spec.config
+                    .model_alias
+                    .as_deref()
+                    .unwrap_or(&spec.image_ref),
+            );
     } else if fname.contains("bare-shim-glmocr") {
         cmd.arg("--serve")
             .arg(spec.listen_port.to_string())

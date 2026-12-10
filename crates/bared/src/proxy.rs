@@ -58,6 +58,7 @@ pub fn openai_router(state: ProxyState) -> Router {
         .route("/v1/lease/{id}", delete(scheduler::delete_lease))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/images/generations", post(images_generations))
         .route("/v1/messages", post(anthropic::messages))
         .route(
             "/v1/audio/transcriptions",
@@ -548,6 +549,77 @@ pub(crate) async fn forward_to_llm_compat(
         started,
         is_sse,
         permit,
+    );
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .body(Body::from_stream(metered))
+        .unwrap()
+}
+
+/// OpenAI-compatible `POST /v1/images/generations` — routes to native image
+/// generation shims (e.g. `bare-shim-qwen-image`) with scale-from-zero and
+/// unified observability metrics.
+async fn images_generations(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let requested = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("qwen-image:latest")
+        .to_string();
+    let started = Instant::now();
+    let resolved_model = resolve_model_for_proxy(&state, &requested, false).await;
+    let boot_started = Instant::now();
+    let vm = match ensure_vm_running(&state, &resolved_model).await {
+        Ok(vm) => vm,
+        Err((status, msg)) => {
+            return (status, Json(ErrorResponse { error: msg })).into_response();
+        }
+    };
+    let cold_boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
+    state.metrics.on_request_start(&vm.id);
+    let upstream_url = format!("{}/v1/images/generations", vm.endpoint);
+    let mut req = state.http.post(&upstream_url).json(&payload);
+    if let Some(auth) = headers.get("authorization") {
+        req = req.header("authorization", auth);
+    }
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            state.metrics.on_request_end(&vm.id, None);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: format!("upstream image shim error: {e}"),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let content_type = upstream
+        .headers()
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "application/json".parse().unwrap());
+    let inner = upstream
+        .bytes_stream()
+        .map_err(|e| std::io::Error::other(e.to_string()));
+    let metered = MeteredStream::new(
+        inner,
+        state.metrics.clone(),
+        vm.id.clone(),
+        resolved_model,
+        status.as_u16(),
+        cold_boot_ms,
+        started,
+        false,
+        None,
     );
     Response::builder()
         .status(status)
