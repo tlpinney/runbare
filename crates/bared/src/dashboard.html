@@ -110,8 +110,8 @@
       </div>
     </div>
 
-    <!-- CPU Usage + Network Bandwidth Running Area Graphs -->
-    <div class="grid-2" style="margin-bottom:14px">
+    <!-- CPU Usage + Network Ingress / Egress Running Area Graphs -->
+    <div class="grid-3" style="margin-bottom:14px">
       <div class="card">
         <div class="card-title"><span>CPU Utilization</span><span id="cpu-cores" class="mono">—</span></div>
         <div class="metric-row">
@@ -122,12 +122,21 @@
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Network Bandwidth</span><span id="net-peak" class="mono">peak 0.0 MB/s</span></div>
+        <div class="card-title"><span>Network Ingress (RX)</span><span id="net-rx-peak" class="mono">peak 0.0 MB/s</span></div>
         <div class="metric-row">
-          <div id="net-val" class="big mono" style="color:var(--green)">0.0 MB/s</div>
-          <div id="net-sub" class="muted mono" style="text-align:right">↓ 0.0 · ↑ 0.0 MB/s</div>
+          <div id="net-rx-val" class="big mono" style="color:var(--green)">0.0 MB/s</div>
+          <div class="muted mono" style="text-align:right">↓ inbound</div>
         </div>
-        <div class="chart-box"><svg id="chart-net" viewBox="0 0 300 84" preserveAspectRatio="none"></svg></div>
+        <div class="chart-box"><svg id="chart-net-rx" viewBox="0 0 300 84" preserveAspectRatio="none"></svg></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Network Egress (TX)</span><span id="net-tx-peak" class="mono">peak 0.0 MB/s</span></div>
+        <div class="metric-row">
+          <div id="net-tx-val" class="big mono" style="color:var(--amber)">0.0 MB/s</div>
+          <div class="muted mono" style="text-align:right">↑ outbound</div>
+        </div>
+        <div class="chart-box"><svg id="chart-net-tx" viewBox="0 0 300 84" preserveAspectRatio="none"></svg></div>
       </div>
     </div>
 
@@ -213,7 +222,8 @@
     const gpuHist = Array(HIST_LEN).fill(0);
     const memHist = Array(HIST_LEN).fill(0);
     const cpuHist = Array(HIST_LEN).fill(0);
-    const netHist = Array(HIST_LEN).fill(0);
+    const netRxHist = Array(HIST_LEN).fill(0);
+    const netTxHist = Array(HIST_LEN).fill(0);
 
     function renderAreaChart(svgId, series, maxVal, colorVar, gradId) {
       const svg = document.getElementById(svgId);
@@ -325,17 +335,21 @@
         document.getElementById('cpu-load-sub').textContent = `load ${(st.host.loadAvg1m ?? 0).toFixed(2)}`;
         renderAreaChart('chart-cpu', cpuHist, 100, cpuPct > 85 ? 'var(--amber)' : 'var(--accent)', 'gCpu');
 
-        // 5. Network Bandwidth running area chart
+        // 5. Network Ingress (RX) & Egress (TX) running area charts
         const rxMB = d.net ? (d.net.rx_bytes_per_sec / (1024 * 1024)) : 0;
         const txMB = d.net ? (d.net.tx_bytes_per_sec / (1024 * 1024)) : 0;
-        const netTot = rxMB + txMB;
-        netHist.push(netTot);
-        if (netHist.length > HIST_LEN) netHist.shift();
-        const netPeak = Math.max(0, ...netHist);
-        document.getElementById('net-val').textContent = `${netTot.toFixed(1)} MB/s`;
-        document.getElementById('net-sub').textContent = `↓ ${rxMB.toFixed(1)} · ↑ ${txMB.toFixed(1)} MB/s`;
-        document.getElementById('net-peak').textContent = `peak ${netPeak.toFixed(1)} MB/s`;
-        renderAreaChart('chart-net', netHist, 10, 'var(--green)', 'gNet');
+        netRxHist.push(rxMB);
+        if (netRxHist.length > HIST_LEN) netRxHist.shift();
+        netTxHist.push(txMB);
+        if (netTxHist.length > HIST_LEN) netTxHist.shift();
+        const rxPeak = Math.max(0, ...netRxHist);
+        const txPeak = Math.max(0, ...netTxHist);
+        document.getElementById('net-rx-val').textContent = `${rxMB.toFixed(1)} MB/s`;
+        document.getElementById('net-rx-peak').textContent = `peak ${rxPeak.toFixed(1)} MB/s`;
+        renderAreaChart('chart-net-rx', netRxHist, 10, 'var(--green)', 'gNetRx');
+        document.getElementById('net-tx-val').textContent = `${txMB.toFixed(1)} MB/s`;
+        document.getElementById('net-tx-peak').textContent = `peak ${txPeak.toFixed(1)} MB/s`;
+        renderAreaChart('chart-net-tx', netTxHist, 10, 'var(--amber)', 'gNetTx');
 
         // KPI strip
         document.getElementById('tok-total').textContent = `${(st.totalTokens ?? 0).toLocaleString()}`;
