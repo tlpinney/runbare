@@ -193,11 +193,13 @@ impl ShimSupervisor {
                 Ok(status) => {
                     let mut map = vms.write().await;
                     if let Some(m) = map.get_mut(&watch_id) {
-                        m.instance.status = if status.success() {
-                            VmStatus::Stopped
-                        } else {
-                            VmStatus::Failed
-                        };
+                        if m.instance.status != VmStatus::Stopped {
+                            m.instance.status = if status.success() {
+                                VmStatus::Stopped
+                            } else {
+                                VmStatus::Failed
+                            };
+                        }
                         m.instance.pid = None;
                         m.pid = None;
                     }
