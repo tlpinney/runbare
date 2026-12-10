@@ -38,7 +38,29 @@ struct CachedGpu {
     stats: Option<GpuStats>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NetStats {
+    pub rx_bytes_per_sec: f64,
+    pub tx_bytes_per_sec: f64,
+}
+
+struct CachedCpu {
+    sampled_at: Instant,
+    prev_total: u64,
+    prev_idle: u64,
+    pct: Option<f64>,
+}
+
+struct CachedNet {
+    sampled_at: Instant,
+    prev_rx: u64,
+    prev_tx: u64,
+    stats: NetStats,
+}
+
 static GPU_CACHE: OnceLock<Mutex<Option<CachedGpu>>> = OnceLock::new();
+static CPU_CACHE: OnceLock<Mutex<Option<CachedCpu>>> = OnceLock::new();
+static NET_CACHE: OnceLock<Mutex<Option<CachedNet>>> = OnceLock::new();
 
 pub fn sample_gpu_cached() -> Option<GpuStats> {
     let lock = GPU_CACHE.get_or_init(|| Mutex::new(None));
@@ -248,6 +270,156 @@ fn sample_host_uptime_secs() -> Option<u64> {
     }
 }
 
+fn parse_proc_stat_cpu(raw: &str) -> Option<(u64, u64)> {
+    let line = raw.lines().find(|l| l.starts_with("cpu "))?;
+    let vals: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+    let total: u64 = vals.iter().copied().sum();
+    Some((total, idle))
+}
+
+fn parse_proc_net_dev(raw: &str) -> Option<(u64, u64)> {
+    let mut rx_sum = 0u64;
+    let mut tx_sum = 0u64;
+    let mut found = false;
+    for line in raw.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface.trim();
+        if iface == "lo" || iface.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() >= 9
+            && let (Ok(rx), Ok(tx)) = (cols[0].parse::<u64>(), cols[8].parse::<u64>())
+        {
+            rx_sum = rx_sum.saturating_add(rx);
+            tx_sum = tx_sum.saturating_add(tx);
+            found = true;
+        }
+    }
+    if found { Some((rx_sum, tx_sum)) } else { None }
+}
+
+fn read_net_totals() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/net/dev").ok()?;
+        parse_proc_net_dev(&raw)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/netstat")
+            .args(["-ibn"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut rx_sum = 0u64;
+        let mut tx_sum = 0u64;
+        let mut seen = std::collections::HashSet::new();
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            let iface = cols[0];
+            if iface.starts_with("lo") || !cols[2].starts_with("<Link#") || !seen.insert(iface.to_string()) {
+                continue;
+            }
+            if let (Ok(rx), Ok(tx)) = (cols[6].parse::<u64>(), cols[9].parse::<u64>()) {
+                rx_sum = rx_sum.saturating_add(rx);
+                tx_sum = tx_sum.saturating_add(tx);
+            }
+        }
+        Some((rx_sum, tx_sum))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn sample_cpu_pct_cached() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let lock = CPU_CACHE.get_or_init(|| Mutex::new(None));
+        let mut guard = lock.lock().unwrap();
+        let now = Instant::now();
+        if let Some(c) = guard.as_ref()
+            && now.duration_since(c.sampled_at) < Duration::from_millis(800)
+        {
+            return c.pct;
+        }
+        let raw = std::fs::read_to_string("/proc/stat").ok()?;
+        let (total, idle) = parse_proc_stat_cpu(&raw)?;
+        let pct = if let Some(prev) = guard.as_ref() {
+            let dt = total.saturating_sub(prev.prev_total);
+            let di = idle.saturating_sub(prev.prev_idle);
+            if dt > 0 {
+                Some(((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0)
+            } else {
+                prev.pct
+            }
+        } else {
+            Some(0.0)
+        };
+        *guard = Some(CachedCpu {
+            sampled_at: now,
+            prev_total: total,
+            prev_idle: idle,
+            pct,
+        });
+        pct
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = &CPU_CACHE;
+        None
+    }
+}
+
+fn sample_net_cached() -> Option<NetStats> {
+    let lock = NET_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap();
+    let now = Instant::now();
+    if let Some(c) = guard.as_ref()
+        && now.duration_since(c.sampled_at) < Duration::from_millis(800)
+    {
+        return Some(c.stats.clone());
+    }
+    let (rx, tx) = read_net_totals()?;
+    let stats = if let Some(prev) = guard.as_ref() {
+        let secs = now.duration_since(prev.sampled_at).as_secs_f64().max(0.1);
+        NetStats {
+            rx_bytes_per_sec: rx.saturating_sub(prev.prev_rx) as f64 / secs,
+            tx_bytes_per_sec: tx.saturating_sub(prev.prev_tx) as f64 / secs,
+        }
+    } else {
+        NetStats {
+            rx_bytes_per_sec: 0.0,
+            tx_bytes_per_sec: 0.0,
+        }
+    };
+    *guard = Some(CachedNet {
+        sampled_at: now,
+        prev_rx: rx,
+        prev_tx: tx,
+        stats: stats.clone(),
+    });
+    Some(stats)
+}
+
 pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoResponse {
     let vms = state.supervisor.list().await;
     let mut managed_pids: std::collections::HashSet<u32> =
@@ -262,11 +434,16 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
     );
     let scheduler = state.scheduler.status();
     let traces = state.metrics.traces(None, 15);
-    let (mut gpu, host_uptime_secs) = tokio::task::spawn_blocking(|| {
-        (sample_gpu_cached(), sample_host_uptime_secs())
+    let (mut gpu, host_uptime_secs, cpu_pct, net) = tokio::task::spawn_blocking(|| {
+        (
+            sample_gpu_cached(),
+            sample_host_uptime_secs(),
+            sample_cpu_pct_cached(),
+            sample_net_cached(),
+        )
     })
     .await
-    .unwrap_or((None, None));
+    .unwrap_or((None, None, None, None));
     if let Some(ref mut g) = gpu {
         for p in &mut g.processes {
             p.managed = managed_pids.contains(&p.pid);
@@ -278,6 +455,8 @@ pub async fn get_dashboard_data(State(state): State<ProxyState>) -> impl IntoRes
         "scheduler": scheduler,
         "services": services,
         "gpu": gpu,
+        "cpu_pct": cpu_pct,
+        "net": net,
         "host_uptime_secs": host_uptime_secs,
         "traces": traces,
     }))

@@ -110,6 +110,27 @@
       </div>
     </div>
 
+    <!-- CPU Usage + Network Bandwidth Running Area Graphs -->
+    <div class="grid-2" style="margin-bottom:14px">
+      <div class="card">
+        <div class="card-title"><span>CPU Utilization</span><span id="cpu-cores" class="mono">—</span></div>
+        <div class="metric-row">
+          <div id="cpu-util" class="big mono" style="color:var(--accent)">0%</div>
+          <div id="cpu-load-sub" class="muted mono" style="text-align:right">load 0.00</div>
+        </div>
+        <div class="chart-box"><svg id="chart-cpu" viewBox="0 0 300 84" preserveAspectRatio="none"></svg></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Network Bandwidth</span><span id="net-peak" class="mono">peak 0.0 MB/s</span></div>
+        <div class="metric-row">
+          <div id="net-val" class="big mono" style="color:var(--green)">0.0 MB/s</div>
+          <div id="net-sub" class="muted mono" style="text-align:right">↓ 0.0 · ↑ 0.0 MB/s</div>
+        </div>
+        <div class="chart-box"><svg id="chart-net" viewBox="0 0 300 84" preserveAspectRatio="none"></svg></div>
+      </div>
+    </div>
+
     <!-- Compact KPI Strip -->
     <div class="kpi-strip">
       <div class="kpi"><span class="muted">Tokens Generated</span><span id="tok-total" class="kpi-val mono">0</span></div>
@@ -191,6 +212,8 @@
     const HIST_LEN = 60;
     const gpuHist = Array(HIST_LEN).fill(0);
     const memHist = Array(HIST_LEN).fill(0);
+    const cpuHist = Array(HIST_LEN).fill(0);
+    const netHist = Array(HIST_LEN).fill(0);
 
     function renderAreaChart(svgId, series, maxVal, colorVar, gradId) {
       const svg = document.getElementById(svgId);
@@ -290,6 +313,29 @@
         document.getElementById('mem-pct').textContent = `${pct.toFixed(0)}% of ${fmtGiB(tot)}`;
         document.getElementById('cpu-sub').textContent = `load ${(st.host.loadAvg1m ?? 0).toFixed(2)} (${st.host.cpuCount ?? 0}c)`;
         renderAreaChart('chart-mem', memHist, 100, pct > 85 ? 'var(--red)' : 'var(--purple)', 'gMem');
+
+        // 4. CPU Utilization running area chart
+        const cores = st.host.cpuCount || 1;
+        const cpuPct = d.cpu_pct != null ? Math.min(100, Math.max(0, d.cpu_pct)) : Math.min(100, ((st.host.loadAvg1m ?? 0) / cores) * 100);
+        cpuHist.push(cpuPct);
+        if (cpuHist.length > HIST_LEN) cpuHist.shift();
+        document.getElementById('cpu-util').textContent = `${cpuPct.toFixed(0)}%`;
+        document.getElementById('cpu-util').style.color = cpuPct > 85 ? 'var(--amber)' : 'var(--accent)';
+        document.getElementById('cpu-cores').textContent = `${cores} cores`;
+        document.getElementById('cpu-load-sub').textContent = `load ${(st.host.loadAvg1m ?? 0).toFixed(2)}`;
+        renderAreaChart('chart-cpu', cpuHist, 100, cpuPct > 85 ? 'var(--amber)' : 'var(--accent)', 'gCpu');
+
+        // 5. Network Bandwidth running area chart
+        const rxMB = d.net ? (d.net.rx_bytes_per_sec / (1024 * 1024)) : 0;
+        const txMB = d.net ? (d.net.tx_bytes_per_sec / (1024 * 1024)) : 0;
+        const netTot = rxMB + txMB;
+        netHist.push(netTot);
+        if (netHist.length > HIST_LEN) netHist.shift();
+        const netPeak = Math.max(0, ...netHist);
+        document.getElementById('net-val').textContent = `${netTot.toFixed(1)} MB/s`;
+        document.getElementById('net-sub').textContent = `↓ ${rxMB.toFixed(1)} · ↑ ${txMB.toFixed(1)} MB/s`;
+        document.getElementById('net-peak').textContent = `peak ${netPeak.toFixed(1)} MB/s`;
+        renderAreaChart('chart-net', netHist, 10, 'var(--green)', 'gNet');
 
         // KPI strip
         document.getElementById('tok-total').textContent = `${(st.totalTokens ?? 0).toLocaleString()}`;
