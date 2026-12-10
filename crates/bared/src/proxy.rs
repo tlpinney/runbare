@@ -545,8 +545,9 @@ async fn forward_to_llm_compat(
         .unwrap()
 }
 
-/// OpenAI-compatible `POST /v1/embeddings` — routes to a managed `llm_compat`
-/// service (e.g. Ollama `nomic-embed-text`) when configured.
+/// OpenAI-compatible `POST /v1/embeddings` — serves native `bare-shim-embed`
+/// images first (scale-to-zero + unified telemetry), falling back to a managed
+/// `llm_compat` service (e.g. Ollama) when the model isn't installed natively.
 async fn embeddings(
     State(state): State<ProxyState>,
     headers: HeaderMap,
@@ -557,6 +558,65 @@ async fn embeddings(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let started = Instant::now();
+    if !model.is_empty() {
+        let resolved_model = resolve_model_for_proxy(&state, &model, false).await;
+        let boot_started = Instant::now();
+        match ensure_vm_running(&state, &resolved_model).await {
+            Ok(vm) => {
+                let cold_boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
+                state.metrics.on_request_start(&vm.id);
+                let upstream_url = format!("{}/v1/embeddings", vm.endpoint);
+                let mut req = state.http.post(&upstream_url).json(&payload);
+                if let Some(auth) = headers.get("authorization") {
+                    req = req.header("authorization", auth);
+                }
+                let upstream = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        state.metrics.on_request_end(&vm.id, None);
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(ErrorResponse {
+                                error: format!("upstream embed shim error: {e}"),
+                            }),
+                        )
+                            .into_response();
+                    }
+                };
+                let status = StatusCode::from_u16(upstream.status().as_u16())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let content_type = upstream
+                    .headers()
+                    .get("content-type")
+                    .cloned()
+                    .unwrap_or_else(|| "application/json".parse().unwrap());
+                let inner = upstream
+                    .bytes_stream()
+                    .map_err(|e| std::io::Error::other(e.to_string()));
+                let metered = MeteredStream::new(
+                    inner,
+                    state.metrics.clone(),
+                    vm.id.clone(),
+                    resolved_model,
+                    status.as_u16(),
+                    cold_boot_ms,
+                    started,
+                    false,
+                    None,
+                );
+                return Response::builder()
+                    .status(status)
+                    .header("content-type", content_type)
+                    .body(Body::from_stream(metered))
+                    .unwrap();
+            }
+            Err((StatusCode::NOT_FOUND, _)) => {}
+            Err((status, msg)) => {
+                return (status, Json(ErrorResponse { error: msg })).into_response();
+            }
+        }
+    }
     let Some((svc_name, base_url)) = state.services.llm_compat_upstream() else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -566,7 +626,6 @@ async fn embeddings(
         )
             .into_response();
     };
-    let started = Instant::now();
     forward_to_llm_compat(
         &state,
         &headers,

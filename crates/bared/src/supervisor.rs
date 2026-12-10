@@ -280,6 +280,7 @@ impl ShimSupervisor {
             "qwen4_moe" | "qwen3_5_moe" | "qwen3_5_text" | "qwen3_5_dense" => {
                 Some("bare-shim-qwen4")
             }
+            "nomic_bert" | "nomic_embed" | "embed" => Some("bare-shim-embed"),
             "lfm2_moe" => Some("runbare-lfm2-moe-cuda"),
             "lfm3" => Some("runbare-lfm3"),
             "nemotron3" => Some("runbare-nemotron3-cuda"),
@@ -415,6 +416,25 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         } else {
             "0"
         });
+    } else if fname.contains("bare-shim-embed") {
+        cmd.arg("--serve")
+            .arg(spec.listen_port.to_string())
+            .arg("--host")
+            .arg(&spec.listen_host)
+            .arg("--weights")
+            .arg(&spec.weights_path)
+            .arg("--ctx")
+            .arg(spec.config.ctx_len.to_string())
+            .arg("--model-id")
+            .arg(
+                spec.config
+                    .model_alias
+                    .as_deref()
+                    .unwrap_or(&spec.image_ref),
+            );
+        if let Some(tok) = &spec.tokenizer_path {
+            cmd.arg("--tokenizer").arg(tok);
+        }
     } else if fname.contains("runbare-lfm2") || fname.contains("runbare-nemotron3") {
         if let Some(sock) = &spec.unix_socket {
             cmd.arg("--unix-sock").arg(sock);
