@@ -326,8 +326,9 @@ impl ServiceManager {
         for svc in self.services.iter() {
             let svc = Arc::clone(svc);
             let metrics = metrics.clone();
+            let sched = scheduler.clone();
             tokio::spawn(async move {
-                if let Err(e) = serve_service_listener(svc.clone(), metrics).await {
+                if let Err(e) = serve_service_listener(svc.clone(), metrics, sched).await {
                     warn!(service = %svc.spec.name, listen = %svc.spec.listen, error = %e, "managed service listener failed");
                 }
             });
@@ -469,7 +470,11 @@ fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-async fn serve_service_listener(svc: Arc<ManagedService>, metrics: MetricsRegistry) -> Result<()> {
+async fn serve_service_listener(
+    svc: Arc<ManagedService>,
+    metrics: MetricsRegistry,
+    scheduler: Scheduler,
+) -> Result<()> {
     let listener = TcpListener::bind(&svc.spec.listen)
         .await
         .with_context(|| format!("binding managed service '{}' on {}", svc.spec.name, svc.spec.listen))?;
@@ -479,6 +484,7 @@ async fn serve_service_listener(svc: Arc<ManagedService>, metrics: MetricsRegist
         let (stream, _peer) = listener.accept().await?;
         let svc = Arc::clone(&svc);
         let metrics = metrics.clone();
+        let scheduler = scheduler.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
             let conn = server_http1::Builder::new()
@@ -489,7 +495,8 @@ async fn serve_service_listener(svc: Arc<ManagedService>, metrics: MetricsRegist
                     service_fn(move |req| {
                         let svc = Arc::clone(&svc);
                         let metrics = metrics.clone();
-                        async move { handle_proxy_request(svc, metrics, req).await }
+                        let scheduler = scheduler.clone();
+                        async move { handle_proxy_request(svc, metrics, scheduler, req).await }
                     }),
                 )
                 .with_upgrades();
@@ -521,8 +528,22 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 async fn handle_proxy_request(
     svc: Arc<ManagedService>,
     metrics: MetricsRegistry,
+    scheduler: Scheduler,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    // Gate requests to benchmark-evictable services before waking them so an
+    // incoming batch request (e.g. ComfyUI /prompt) never boots or touches VRAM
+    // while an exclusive benchmark lease is active.
+    if svc.spec.evict_on_benchmark && scheduler.status().should_unload_batch_vram {
+        info!(
+            service = %svc.spec.name,
+            "holding incoming request until benchmark lease completes"
+        );
+        while scheduler.status().should_unload_batch_vram {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     let t0 = Instant::now();
     svc.in_flight.fetch_add(1, Ordering::SeqCst);
     svc.touch();
