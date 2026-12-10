@@ -277,7 +277,9 @@ impl ShimSupervisor {
         // `qwen4_moe` -> `bare-shim-qwen4`)
         let arch_shim = match model_arch {
             "inkling2_loop" => Some("bare-shim-inkling2"),
-            "qwen4_moe" => Some("bare-shim-qwen4"),
+            "qwen4_moe" | "qwen3_5_moe" | "qwen3_5_text" | "qwen3_5_dense" => {
+                Some("bare-shim-qwen4")
+            }
             "lfm2_moe" => Some("runbare-lfm2-moe-cuda"),
             "lfm3" => Some("runbare-lfm3"),
             "nemotron3" => Some("runbare-nemotron3-cuda"),
@@ -396,13 +398,23 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         if let Some(ple) = &spec.ple_path {
             cmd.arg("--ple").arg(ple);
         }
+        if let Some(mtp) = &spec.speculator_path {
+            cmd.arg("--mtp-cache").arg(mtp);
+        }
         if spec.config.kv_q8 {
             cmd.arg("--kv-q8");
         } else {
             cmd.arg("--kv-q4");
         }
-        cmd.arg("--draft-k")
-            .arg(if spec.config.use_spec { "2" } else { "0" });
+        cmd.arg("--draft-k").arg(if spec.config.use_spec {
+            if spec.speculator_path.is_some() {
+                "3"
+            } else {
+                "2"
+            }
+        } else {
+            "0"
+        });
     } else if fname.contains("runbare-lfm2") || fname.contains("runbare-nemotron3") {
         if let Some(sock) = &spec.unix_socket {
             cmd.arg("--unix-sock").arg(sock);

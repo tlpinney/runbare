@@ -179,8 +179,8 @@
       <div class="card-title"><span>GPU Processes (runbare &amp; External)</span><span id="gpu-proc-count" class="mono">0</span></div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th class="hide-sm">PID</th><th>User</th><th>Source</th><th>Process</th><th class="nowrap">GPU Mem</th></tr></thead>
-          <tbody id="gpu-proc-rows"><tr><td colspan="5" class="muted">No active GPU compute processes reported</td></tr></tbody>
+          <thead><tr><th class="hide-sm">PID</th><th>User</th><th>Source</th><th>Process</th><th class="nowrap">GPU %</th><th class="nowrap">GPU Mem</th></tr></thead>
+          <tbody id="gpu-proc-rows"><tr><td colspan="6" class="muted">No active GPU compute processes reported</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -406,15 +406,18 @@
                 ? '<span class="tag mono" style="color:var(--accent);border-color:var(--accent)">runbare</span>'
                 : '<span class="tag mono" style="color:var(--amber);border-color:var(--amber)">external</span>';
               const mem = p.memory_mib != null ? `${(p.memory_mib / 1024).toFixed(1)} GiB` : '—';
+              const util = p.gpu_util_pct != null ? `${p.gpu_util_pct}%` : '—';
+              const utilColor = p.gpu_util_pct >= 50 ? 'var(--amber)' : p.gpu_util_pct > 0 ? 'var(--accent)' : 'var(--muted)';
               return `<tr>
                 <td class="mono muted hide-sm">${p.pid}</td>
                 <td class="mono nowrap">${esc(p.user ?? '—')}</td>
                 <td class="nowrap">${badge}</td>
                 <td class="mono proc-name" title="${esc(p.name)}">${esc(p.name)}</td>
+                <td class="mono nowrap" style="color:${utilColor}">${util}</td>
                 <td class="mono nowrap">${mem}</td>
               </tr>`;
             }).join('')
-          : '<tr><td colspan="5" class="muted">No active GPU compute processes reported</td></tr>';
+          : '<tr><td colspan="6" class="muted">No active GPU compute processes reported</td></tr>';
 
         // Traces
         const traces = (d.traces || []).slice().reverse();

@@ -546,6 +546,7 @@ mod tests {
                 user: Some("eliot".into()),
                 name: "/home/eliot/ComfyUI/venv/bin/python".into(),
                 memory_mib: Some(20139),
+                gpu_util_pct: Some(42),
                 managed: false,
             }],
         });

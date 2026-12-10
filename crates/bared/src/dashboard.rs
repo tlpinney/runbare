@@ -19,6 +19,7 @@ pub struct GpuProcess {
     pub user: Option<String>,
     pub name: String,
     pub memory_mib: Option<u64>,
+    pub gpu_util_pct: Option<u32>,
     pub managed: bool,
 }
 
@@ -119,8 +120,47 @@ fn parse_nvidia_proc_line(line: &str) -> Option<GpuProcess> {
         user: None,
         name,
         memory_mib,
+        gpu_util_pct: None,
         managed: false,
     })
+}
+
+fn parse_nvidia_pmon(stdout: &str) -> std::collections::HashMap<u32, u32> {
+    let mut map = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Columns: gpu pid type sm mem enc dec jpg ofa command
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let Ok(pid) = cols[1].parse::<u32>() else {
+            continue;
+        };
+        if let Ok(sm) = cols[3].parse::<u32>() {
+            let entry = map.entry(pid).or_insert(0);
+            if sm > *entry {
+                *entry = sm;
+            }
+        }
+    }
+    map
+}
+
+fn query_nvidia_pmon() -> std::collections::HashMap<u32, u32> {
+    let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["pmon", "-c", "1", "-s", "u"])
+        .output()
+    else {
+        return std::collections::HashMap::new();
+    };
+    if !out.status.success() {
+        return std::collections::HashMap::new();
+    }
+    parse_nvidia_pmon(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn lookup_pid_user(pid: u32) -> Option<String> {
@@ -149,14 +189,27 @@ fn query_nvidia_processes() -> Vec<GpuProcess> {
         return Vec::new();
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
+    let mut procs: Vec<GpuProcess> = stdout
         .lines()
         .filter_map(parse_nvidia_proc_line)
         .map(|mut p| {
             p.user = lookup_pid_user(p.pid);
             p
         })
-        .collect()
+        .collect();
+    if !procs.is_empty() {
+        let pmon = query_nvidia_pmon();
+        for p in &mut procs {
+            p.gpu_util_pct = pmon.get(&p.pid).copied();
+        }
+        procs.sort_by(|a, b| {
+            b.gpu_util_pct
+                .unwrap_or(0)
+                .cmp(&a.gpu_util_pct.unwrap_or(0))
+                .then_with(|| b.memory_mib.unwrap_or(0).cmp(&a.memory_mib.unwrap_or(0)))
+        });
+    }
+    procs
 }
 
 fn query_nvidia_smi() -> Option<GpuStats> {
@@ -483,6 +536,16 @@ mod tests {
         let p = parse_nvidia_proc_line("2715, /home/eliot/ComfyUI/venv/bin/python, 28747").unwrap();
         assert_eq!(p.pid, 2715);
         assert_eq!(p.memory_mib, Some(28747));
+        assert_eq!(p.gpu_util_pct, None);
         assert!(!p.managed);
+
+        let pmon = parse_nvidia_pmon(
+            "# gpu pid type sm mem enc dec jpg ofa command\n\
+             # Idx # C/G % % % % % % name\n\
+             0 564670 C 43 0 - - - - python\n\
+             0 999 C - - - - - - idle\n",
+        );
+        assert_eq!(pmon.get(&564670), Some(&43));
+        assert_eq!(pmon.get(&999), None);
     }
 }
