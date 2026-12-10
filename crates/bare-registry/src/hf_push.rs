@@ -4,12 +4,69 @@ use bare_store::Store;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
+
+const CHECKPOINT_MAX_AGE_SECS: u64 = 12 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MultipartCheckpoint {
+    repo_id: String,
+    oid: String,
+    size: u64,
+    chunk_size: u64,
+    completion_href: String,
+    part_urls: Vec<(u64, String)>,
+    completed_etags: BTreeMap<u64, String>,
+    created_at_unix: u64,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn checkpoint_path(oid: &str) -> PathBuf {
+    std::env::temp_dir()
+        .join("runbare-lfs-resume")
+        .join(format!("{oid}.json"))
+}
+
+fn load_valid_checkpoint(
+    path: &Path,
+    repo_id: &str,
+    oid: &str,
+    size: u64,
+) -> Option<MultipartCheckpoint> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cp: MultipartCheckpoint = serde_json::from_str(&raw).ok()?;
+    let age = now_unix_secs().saturating_sub(cp.created_at_unix);
+    if cp.repo_id == repo_id && cp.oid == oid && cp.size == size && age < CHECKPOINT_MAX_AGE_SECS {
+        Some(cp)
+    } else {
+        let _ = std::fs::remove_file(path);
+        None
+    }
+}
+
+fn save_checkpoint(path: &Path, cp: &MultipartCheckpoint) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec(cp)
+        && std::fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct LfsBatchResponse {
@@ -209,23 +266,61 @@ pub async fn push_hf(
                     .context("LFS response returned unknown oid")?;
 
                 if is_multipart || upload.header.contains_key("chunk_size") {
-                    let chunk_size: u64 = upload
-                        .header
-                        .get("chunk_size")
-                        .context("multipart LFS response missing chunk_size header")?
-                        .parse()
-                        .context("invalid chunk_size in multipart LFS header")?;
-                    let mut part_urls: Vec<(u64, String)> = upload
-                        .header
+                    let cp_path = checkpoint_path(&obj.oid);
+                    let mut cp = if let Some(existing) =
+                        load_valid_checkpoint(&cp_path, repo_id, &obj.oid, *size)
+                    {
+                        info!(
+                            oid = %obj.oid,
+                            resumed_parts = existing.completed_etags.len(),
+                            total_parts = existing.part_urls.len(),
+                            "resuming multipart LFS upload from saved ETag checkpoint"
+                        );
+                        existing
+                    } else {
+                        let chunk_size: u64 = upload
+                            .header
+                            .get("chunk_size")
+                            .context("multipart LFS response missing chunk_size header")?
+                            .parse()
+                            .context("invalid chunk_size in multipart LFS header")?;
+                        let mut part_urls: Vec<(u64, String)> = upload
+                            .header
+                            .iter()
+                            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|n| (n, v.clone())))
+                            .collect();
+                        part_urls.sort_by_key(|(n, _)| *n);
+                        let fresh = MultipartCheckpoint {
+                            repo_id: repo_id.to_string(),
+                            oid: obj.oid.clone(),
+                            size: *size,
+                            chunk_size,
+                            completion_href: upload.href.clone(),
+                            part_urls,
+                            completed_etags: BTreeMap::new(),
+                            created_at_unix: now_unix_secs(),
+                        };
+                        save_checkpoint(&cp_path, &fresh);
+                        fresh
+                    };
+
+                    let chunk_size = cp.chunk_size;
+                    let total_parts = cp.part_urls.len();
+                    let remaining_parts: Vec<(u64, String)> = cp
+                        .part_urls
                         .iter()
-                        .filter_map(|(k, v)| k.parse::<u64>().ok().map(|n| (n, v.clone())))
+                        .filter(|(n, _)| !cp.completed_etags.contains_key(n))
+                        .cloned()
                         .collect();
-                    part_urls.sort_by_key(|(n, _)| *n);
+                    let already_done = total_parts.saturating_sub(remaining_parts.len());
+
                     info!(
                         oid = %obj.oid,
                         size,
                         chunk_size,
-                        parts = part_urls.len(),
+                        parts = total_parts,
+                        already_done,
+                        remaining = remaining_parts.len(),
                         "uploading multipart LFS blob to Hugging Face"
                     );
 
@@ -233,16 +328,18 @@ pub async fn push_hf(
                     use std::sync::atomic::{AtomicUsize, Ordering};
                     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-                    let total_parts = part_urls.len();
-                    let sem = Arc::new(tokio::sync::Semaphore::new(2));
-                    let done_count = Arc::new(AtomicUsize::new(0));
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                    let done_count = Arc::new(AtomicUsize::new(already_done));
+                    let cp_shared = Arc::new(std::sync::Mutex::new(cp.clone()));
                     let mut join_set = tokio::task::JoinSet::new();
 
-                    for (part_num, part_url) in part_urls {
+                    for (part_num, part_url) in remaining_parts {
                         let permit = sem.clone().acquire_owned().await?;
                         let http = http.clone();
                         let path = local_path.clone();
                         let done_count = done_count.clone();
+                        let cp_shared = cp_shared.clone();
+                        let cp_path_task = cp_path.clone();
                         let size_total = *size;
                         join_set.spawn(async move {
                             let _permit = permit;
@@ -259,7 +356,7 @@ pub async fn push_hf(
                                 match http
                                     .put(&part_url)
                                     .header("Content-Length", part_len)
-                                    .timeout(std::time::Duration::from_secs(600))
+                                    .timeout(std::time::Duration::from_secs(60))
                                     .body(buf.clone())
                                     .send()
                                     .await
@@ -279,6 +376,9 @@ pub async fn push_hf(
                                         let st = part_resp.status();
                                         let body = part_resp.text().await.unwrap_or_default();
                                         last_err = format!("HTTP {st}: {body}");
+                                        if st.as_u16() == 403 {
+                                            let _ = std::fs::remove_file(&cp_path_task);
+                                        }
                                         if !st.is_server_error() && st.as_u16() != 429 && st.as_u16() != 408 {
                                             bail!("LFS multipart PUT part {part_num} failed ({last_err})");
                                         }
@@ -305,6 +405,12 @@ pub async fn push_hf(
                                 )
                             })?;
                             let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Ok(mut guard) = cp_shared.lock() {
+                                guard.completed_etags.insert(part_num, etag.clone());
+                                if done % 10 == 0 || done == total_parts {
+                                    save_checkpoint(&cp_path_task, &guard);
+                                }
+                            }
                             if done % 25 == 0 || done == total_parts {
                                 info!(
                                     completed = done,
@@ -317,13 +423,13 @@ pub async fn push_hf(
                         });
                     }
 
-                    let mut parts_raw: Vec<(u64, String)> = Vec::with_capacity(total_parts);
                     while let Some(res) = join_set.join_next().await {
-                        parts_raw.push(res??);
+                        let (part_num, etag) = res??;
+                        cp.completed_etags.insert(part_num, etag);
                     }
-                    parts_raw.sort_by_key(|(n, _)| *n);
-                    let completed_parts: Vec<serde_json::Value> = parts_raw
-                        .into_iter()
+                    let completed_parts: Vec<serde_json::Value> = cp
+                        .completed_etags
+                        .iter()
                         .map(|(part_num, etag)| {
                             json!({
                                 "partNumber": part_num,
@@ -334,7 +440,7 @@ pub async fn push_hf(
 
                     // Complete the multipart upload
                     let complete_resp = http
-                        .post(&upload.href)
+                        .post(&cp.completion_href)
                         .json(&json!({
                             "oid": obj.oid,
                             "parts": completed_parts,
@@ -344,8 +450,10 @@ pub async fn push_hf(
                     if !complete_resp.status().is_success() {
                         let st = complete_resp.status();
                         let body = complete_resp.text().await.unwrap_or_default();
+                        let _ = std::fs::remove_file(&cp_path);
                         bail!("LFS multipart completion failed (HTTP {st}): {body}");
                     }
+                    let _ = std::fs::remove_file(&cp_path);
                     blobs_uploaded += 1;
                 } else {
                     info!(oid = %obj.oid, size, "uploading LFS blob to Hugging Face");
