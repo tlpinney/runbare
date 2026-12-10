@@ -59,6 +59,10 @@ pub fn openai_router(state: ProxyState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/images/generations", post(images_generations))
+        .route(
+            "/v1/images/edits",
+            post(images_edits).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/v1/messages", post(anthropic::messages))
         .route(
             "/v1/audio/transcriptions",
@@ -557,19 +561,18 @@ pub(crate) async fn forward_to_llm_compat(
         .unwrap()
 }
 
-/// OpenAI-compatible `POST /v1/images/generations` — routes to native image
-/// generation shims (e.g. `bare-shim-qwen-image`) with scale-from-zero and
-/// unified observability metrics.
-async fn images_generations(
-    State(state): State<ProxyState>,
+async fn forward_images(
+    state: ProxyState,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    payload: Value,
+    default_model: &str,
+    path: &str,
 ) -> Response {
     let requested = payload
         .get("model")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("qwen-image:latest")
+        .unwrap_or(default_model)
         .to_string();
     let started = Instant::now();
     let resolved_model = resolve_model_for_proxy(&state, &requested, false).await;
@@ -582,7 +585,7 @@ async fn images_generations(
     };
     let cold_boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
     state.metrics.on_request_start(&vm.id);
-    let upstream_url = format!("{}/v1/images/generations", vm.endpoint);
+    let upstream_url = format!("{}{}", vm.endpoint, path);
     let mut req = state.http.post(&upstream_url).json(&payload);
     if let Some(auth) = headers.get("authorization") {
         req = req.header("authorization", auth);
@@ -626,6 +629,27 @@ async fn images_generations(
         .header("content-type", content_type)
         .body(Body::from_stream(metered))
         .unwrap()
+}
+
+/// OpenAI-compatible `POST /v1/images/generations` — routes to native image
+/// generation shims (e.g. `bare-shim-qwen-image`) with scale-from-zero and
+/// unified observability metrics.
+async fn images_generations(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    forward_images(state, headers, payload, "qwen-image:latest", "/v1/images/generations").await
+}
+
+/// OpenAI-compatible `POST /v1/images/edits` — routes to native image edit
+/// shims (e.g. `qwen-image-edit:latest`) with scale-from-zero and telemetry.
+async fn images_edits(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    forward_images(state, headers, payload, "qwen-image-edit:latest", "/v1/images/edits").await
 }
 
 /// OpenAI-compatible `POST /v1/embeddings` — serves native `bare-shim-embed`
