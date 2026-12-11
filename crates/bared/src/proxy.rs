@@ -78,6 +78,7 @@ pub fn openai_router(state: ProxyState) -> Router {
             post(crate::audio_proxy::transcriptions)
                 .layer(axum::extract::DefaultBodyLimit::max(crate::audio_proxy::MAX_UPLOAD_BYTES)),
         )
+        .route("/v1/audio/speech", post(audio_speech))
         // Ollama drop-in API compatibility (`/api/*`)
         .route("/api/tags", get(ollama::tags))
         .route("/api/ps", get(ollama::ps))
@@ -1043,6 +1044,85 @@ async fn videos_delete(State(state): State<ProxyState>, Path(id): Path<String>) 
             StatusCode::BAD_GATEWAY,
             Json(ErrorResponse {
                 error: format!("video shim unreachable: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// OpenAI standard Audio Generation / Speech API: `POST /v1/audio/speech`.
+/// Routes to any registered audio plugin shim (e.g. SFX, music, TTS) and returns
+/// the raw audio response (`audio/wav`, `audio/mpeg`, etc.).
+async fn audio_speech(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let auth = match state.scheduler.authenticate(&headers) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: msg })).into_response();
+        }
+    };
+    let Some(raw_model) = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "missing required 'model' field".into(),
+            }),
+        )
+            .into_response();
+    };
+    let resolved = resolve_model_for_proxy(&state, raw_model, false).await;
+    if !auth.can_access_model(&resolved) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: format!("access denied for model '{resolved}'"),
+            }),
+        )
+            .into_response();
+    }
+    let vm = match ensure_vm_running(&state, &resolved).await {
+        Ok(vm) => vm,
+        Err((code, msg)) => {
+            return (code, Json(ErrorResponse { error: msg })).into_response();
+        }
+    };
+    state.metrics.touch_vm(&vm.id);
+    let url = format!("{}/v1/audio/speech", vm.endpoint.trim_end_matches('/'));
+    match state
+        .http
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("audio/wav")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header("content-type", ct)
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: format!("audio shim unreachable: {e}"),
             }),
         )
             .into_response(),
