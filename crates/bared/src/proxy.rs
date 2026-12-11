@@ -386,6 +386,10 @@ pub(crate) async fn ensure_memory_available(
     let Some(weight_bytes) = estimate_model_mem_bytes(store, incoming_model) else {
         return Ok(());
     };
+    // Skip the multi-GiB host memory guard for tiny weights (< 64 MiB, e.g. mock/test shims).
+    if weight_bytes < 64 * 1024 * 1024 {
+        return Ok(());
+    }
     let headroom = mem_headroom_bytes();
     let required = weight_bytes.saturating_add(headroom);
 
