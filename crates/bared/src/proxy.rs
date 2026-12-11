@@ -591,6 +591,10 @@ async fn chat_completions(
         .await;
     }
 
+    let has_tools = payload
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
     let mut upstream_payload = payload;
     upstream_payload["model"] = json!(resolved_model);
 
@@ -627,6 +631,32 @@ async fn chat_completions(
         .to_lowercase()
         .contains("text/event-stream");
 
+    if has_tools && !is_sse {
+        let raw_bytes = match upstream.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                state.metrics.on_request_end(&vm.id, None);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(ErrorResponse {
+                        error: format!("upstream VM read error: {e}"),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+        let final_bytes = crate::tool_calls::rewrite_json_response(&raw_bytes)
+            .map(Bytes::from)
+            .unwrap_or(raw_bytes);
+        state.metrics.on_request_end(&vm.id, None);
+        drop(permit);
+        return Response::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .body(Body::from(final_bytes))
+            .unwrap();
+    }
+
     let inner = upstream
         .bytes_stream()
         .map_err(|e| std::io::Error::other(e.to_string()));
@@ -641,7 +671,11 @@ async fn chat_completions(
         is_sse,
         Some(permit),
     );
-    let body = Body::from_stream(metered);
+    let body = if has_tools && is_sse {
+        Body::from_stream(crate::tool_calls::ToolCallSseStream::new(metered))
+    } else {
+        Body::from_stream(metered)
+    };
 
     Response::builder()
         .status(status)

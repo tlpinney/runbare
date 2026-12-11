@@ -9,6 +9,7 @@ mod scheduler;
 mod services;
 mod supervisor;
 mod telemetry;
+mod tool_calls;
 
 use anyhow::Result;
 use axum::{
