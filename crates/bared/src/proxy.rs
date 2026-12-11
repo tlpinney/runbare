@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Request, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -40,6 +40,7 @@ pub struct ProxyState {
     pub max_loaded_models: Option<usize>,
     pub http: Client,
     pub boot_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pub video_jobs: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl axum::extract::FromRef<ProxyState> for Scheduler {
@@ -63,6 +64,14 @@ pub fn openai_router(state: ProxyState) -> Router {
             "/v1/images/edits",
             post(images_edits).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
+        .route(
+            "/v1/videos",
+            post(videos_create)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+                .get(videos_list),
+        )
+        .route("/v1/videos/{id}", get(videos_get).delete(videos_delete))
+        .route("/v1/videos/{id}/content", get(videos_content))
         .route("/v1/messages", post(anthropic::messages))
         .route(
             "/v1/audio/transcriptions",
@@ -342,7 +351,7 @@ fn parse_json_manifest_weights_bytes(raw: &str) -> Option<u64> {
     let map = obj.as_object()?;
     let mut sum: u64 = 0;
     let mut found_any = false;
-    for key in ["mmdit", "te", "vae", "weights", "model", "mmproj"] {
+    for key in ["mmdit", "dit", "te", "vae", "clip", "weights", "model", "mmproj"] {
         if let Some(p) = map.get(key).and_then(|v| v.as_str()) {
             if let Ok(meta) = std::fs::metadata(p) {
                 if meta.is_file() {
@@ -795,6 +804,211 @@ async fn images_edits(
     Json(payload): Json<Value>,
 ) -> Response {
     forward_images(state, headers, payload, "qwen-image-edit:latest", "/v1/images/edits").await
+}
+
+/// OpenAI standard Videos API: `POST /v1/videos` (async job creation).
+async fn videos_create(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let auth = match state.scheduler.authenticate(&headers) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: msg })).into_response();
+        }
+    };
+    let Some(raw_model) = payload.get("model").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "missing required 'model' field".into(),
+            }),
+        )
+            .into_response();
+    };
+    let resolved = resolve_model_for_proxy(&state, raw_model, false).await;
+    if !auth.can_access_model(&resolved) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: format!("access denied for model '{resolved}'"),
+            }),
+        )
+            .into_response();
+    }
+    let vm = match ensure_vm_running(&state, &resolved).await {
+        Ok(vm) => vm,
+        Err((code, msg)) => {
+            return (code, Json(ErrorResponse { error: msg })).into_response();
+        }
+    };
+    state.metrics.touch_vm(&vm.id);
+    let url = format!("{}/v1/videos", vm.endpoint.trim_end_matches('/'));
+    match state
+        .http
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            if status.is_success() {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(jid) = v.get("id").and_then(|s| s.as_str()) {
+                        state
+                            .video_jobs
+                            .lock()
+                            .await
+                            .insert(jid.to_string(), vm.endpoint.clone());
+                    }
+                }
+            }
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: format!("video shim unreachable: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn videos_list(State(state): State<ProxyState>) -> Response {
+    let endpoints: Vec<String> = {
+        let map = state.video_jobs.lock().await;
+        let mut uniq: Vec<String> = map.values().cloned().collect();
+        uniq.sort();
+        uniq.dedup();
+        uniq
+    };
+    let mut all = Vec::new();
+    for ep in endpoints {
+        let url = format!("{}/v1/videos", ep.trim_end_matches('/'));
+        if let Ok(resp) = state.http.get(&url).timeout(Duration::from_secs(5)).send().await {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                    all.extend(arr.iter().cloned());
+                }
+            }
+        }
+    }
+    Json(json!({ "object": "list", "data": all })).into_response()
+}
+
+async fn videos_get(State(state): State<ProxyState>, Path(id): Path<String>) -> Response {
+    let ep = state.video_jobs.lock().await.get(&id).cloned();
+    let Some(ep) = ep else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("video job '{id}' not found"),
+            }),
+        )
+            .into_response();
+    };
+    let url = format!("{}/v1/videos/{id}", ep.trim_end_matches('/'));
+    match state.http.get(&url).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: format!("video shim unreachable: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn videos_content(State(state): State<ProxyState>, Path(id): Path<String>) -> Response {
+    let ep = state.video_jobs.lock().await.get(&id).cloned();
+    let Some(ep) = ep else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("video job '{id}' not found"),
+            }),
+        )
+            .into_response();
+    };
+    let url = format!("{}/v1/videos/{id}/content", ep.trim_end_matches('/'));
+    match state.http.get(&url).timeout(Duration::from_secs(60)).send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("video/mp4")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header("content-type", ct)
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: format!("video shim unreachable: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn videos_delete(State(state): State<ProxyState>, Path(id): Path<String>) -> Response {
+    let ep = state.video_jobs.lock().await.remove(&id);
+    let Some(ep) = ep else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("video job '{id}' not found"),
+            }),
+        )
+            .into_response();
+    };
+    let url = format!("{}/v1/videos/{id}", ep.trim_end_matches('/'));
+    match state.http.delete(&url).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: format!("video shim unreachable: {e}"),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 /// OpenAI-compatible `POST /v1/embeddings` — serves native `bare-shim-embed`

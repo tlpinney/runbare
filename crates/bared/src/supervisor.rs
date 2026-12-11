@@ -275,23 +275,42 @@ impl ShimSupervisor {
             }
             return Ok(p.clone());
         }
-        // Architecture-specific shim lookup (e.g. `inkling2_loop` -> `bare-shim-inkling2`,
-        // `qwen4_moe` -> `bare-shim-qwen4`)
-        let arch_shim = match model_arch {
-            "inkling2_loop" => Some("bare-shim-inkling2"),
+        // Architecture-specific shim lookup (built-in core shims + convention-based
+        // plugin shims `bare-shim-<arch>` discovered in BARE_SHIM_DIR, /usr/lib/runbare/shims,
+        // sibling dir, or PATH).
+        let plugin_candidate: Option<String> = match model_arch {
+            "inkling2_loop" => Some("bare-shim-inkling2".into()),
             "qwen4_moe" | "qwen3_5_moe" | "qwen3_5_text" | "qwen3_5_dense" => {
-                Some("bare-shim-qwen4")
+                Some("bare-shim-qwen4".into())
             }
-            "nomic_bert" | "nomic_embed" | "embed" => Some("bare-shim-embed"),
-            "glm_ocr" | "glmocr" => Some("bare-shim-glmocr"),
-            "qwen_image" | "qwen_image_edit" => Some("bare-shim-qwen-image"),
-            "lfm2_moe" => Some("runbare-lfm2-moe-cuda"),
-            "lfm3" => Some("runbare-lfm3"),
-            "nemotron3" => Some("runbare-nemotron3-cuda"),
-            "nanbeige" => Some("bare-shim-nanbeige"),
+            "nomic_bert" | "nomic_embed" | "embed" => Some("bare-shim-embed".into()),
+            "glm_ocr" | "glmocr" => Some("bare-shim-glmocr".into()),
+            "qwen_image" | "qwen_image_edit" => Some("bare-shim-qwen-image".into()),
+            "lfm2_moe" => Some("runbare-lfm2-moe-cuda".into()),
+            "lfm3" => Some("runbare-lfm3".into()),
+            "nemotron3" => Some("runbare-nemotron3-cuda".into()),
+            "nanbeige" => Some("bare-shim-nanbeige".into()),
+            other
+                if !other.is_empty()
+                    && other
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+            {
+                Some(format!("bare-shim-{}", other.replace('_', "-")))
+            }
             _ => None,
         };
-        if let Some(arch_shim) = arch_shim {
+        if let Some(arch_shim) = plugin_candidate.as_deref() {
+            if let Ok(shim_dir) = std::env::var("BARE_SHIM_DIR") {
+                let candidate = PathBuf::from(shim_dir).join(arch_shim);
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+            let plugin_dir = Path::new("/usr/lib/runbare/shims").join(arch_shim);
+            if plugin_dir.exists() {
+                return Ok(plugin_dir);
+            }
             if let Ok(exe) = std::env::current_exe()
                 && let Some(dir) = exe.parent()
             {
@@ -534,6 +553,22 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         } else if spec.config.use_spec {
             cmd.arg("--spec");
         }
+    } else if fname.starts_with("bare-shim-")
+        && fname != "bare-shim-kvm"
+        && fname != "bare-shim-mock"
+    {
+        // Standard plugin-shim contract: `--port <p> --model <path> --model-id <id>`
+        cmd.arg("--port")
+            .arg(spec.listen_port.to_string())
+            .arg("--model")
+            .arg(&spec.weights_path)
+            .arg("--model-id")
+            .arg(
+                spec.config
+                    .model_alias
+                    .as_deref()
+                    .unwrap_or(&spec.image_ref),
+            );
     } else {
         cmd.arg("--bundle").arg(spec_path);
     }

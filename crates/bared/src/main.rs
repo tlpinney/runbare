@@ -319,6 +319,7 @@ async fn main() -> Result<()> {
             max_loaded_models,
             http: reqwest::Client::new(),
             boot_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            video_jobs: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         };
         let proxy_app = openai_router(proxy_state);
         let tcp = TcpListener::bind(&addr).await?;
