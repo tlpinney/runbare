@@ -75,6 +75,10 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8080")]
     openai_listen: String,
 
+    /// Optional extra address for drop-in Ollama compatibility (e.g. `0.0.0.0:11434`, or BARE_OLLAMA_LISTEN env)
+    #[arg(long, default_value = "")]
+    ollama_listen: String,
+
     /// Default shim binary path (e.g. ~/.local/libexec/runbare/bare-shim-hvf or bare-shim-kvm)
     #[arg(long)]
     default_shim: Option<PathBuf>,
@@ -309,27 +313,52 @@ async fn main() -> Result<()> {
     let services = ServiceManager::load_optional(args.services_file.as_deref(), &data_dir)?;
     services.start_all(metrics.clone(), scheduler.clone());
 
-    if let Some(addr) = openai_listen {
+    let ollama_listen_raw = if !args.ollama_listen.trim().is_empty() {
+        args.ollama_listen.trim().to_string()
+    } else {
+        std::env::var("BARE_OLLAMA_LISTEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let ollama_listen = if ollama_listen_raw.is_empty() {
+        None
+    } else {
+        Some(ollama_listen_raw)
+    };
+    if openai_listen.is_some() || ollama_listen.is_some() {
         let proxy_state = ProxyState {
             store: Arc::clone(&store),
             supervisor: Arc::clone(&supervisor),
             metrics: metrics.clone(),
             scheduler: scheduler.clone(),
             services: services.clone(),
-            openai_listen: Some(addr.clone()),
+            openai_listen: openai_listen.clone().or_else(|| ollama_listen.clone()),
             max_loaded_models,
             http: reqwest::Client::new(),
             boot_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             video_jobs: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         };
-        let proxy_app = openai_router(proxy_state);
-        let tcp = TcpListener::bind(&addr).await?;
-        info!(%addr, "bared OpenAI proxy listening");
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(tcp, proxy_app).await {
-                tracing::error!(error = %e, "OpenAI proxy exited");
-            }
-        });
+        if let Some(addr) = openai_listen {
+            let proxy_app = openai_router(proxy_state.clone());
+            let tcp = TcpListener::bind(&addr).await?;
+            info!(%addr, "bared OpenAI proxy listening");
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(tcp, proxy_app).await {
+                    tracing::error!(error = %e, "OpenAI proxy exited");
+                }
+            });
+        }
+        if let Some(addr) = ollama_listen {
+            let ollama_app = openai_router(proxy_state);
+            let tcp = TcpListener::bind(&addr).await?;
+            info!(%addr, "bared Ollama-compatible listener active");
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(tcp, ollama_app).await {
+                    tracing::error!(error = %e, "Ollama listener exited");
+                }
+            });
+        }
     }
 
     axum::serve(uds, control_app).await?;

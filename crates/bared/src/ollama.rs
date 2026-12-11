@@ -19,9 +19,29 @@ use crate::proxy::{
 };
 use crate::scheduler::WorkloadMode;
 
-/// `GET /` — Ollama health check (`200 OK "Ollama is running"`).
-pub async fn root_health() -> impl IntoResponse {
-    (StatusCode::OK, "Ollama is running")
+/// `GET /` — Content-negotiated root:
+/// - Browsers (`Accept` contains `text/html`) get `302 Found` → `/ui` (with `Vary: Accept`).
+/// - API/CLI clients (e.g. Ollama SDK/CLI) get `200 OK "Ollama is running"` (with `Vary: Accept`).
+pub async fn root_health(headers: HeaderMap) -> Response {
+    let wants_html = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"));
+    if wants_html {
+        Response::builder()
+            .status(StatusCode::FOUND)
+            .header(axum::http::header::LOCATION, "/ui")
+            .header(axum::http::header::VARY, "Accept")
+            .body(Body::empty())
+            .unwrap()
+    } else {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(axum::http::header::VARY, "Accept")
+            .body(Body::from("Ollama is running"))
+            .unwrap()
+    }
 }
 
 /// `GET /api/version` — Ollama version probe.
