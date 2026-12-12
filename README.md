@@ -9,6 +9,7 @@ A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulli
 | Engine | Cold Boot | Prose | Code | Math | PP512 | 5.5K ctx |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`runbare` (`Q4M3` + EAGLE-3)** | **87 ms** | **58.2 (61.2)** | **82.3** | **103.3** | **374.2** | **34.4 tok/s** |
+| Ollama v0.40.11 (`Q4_K_M`) | ~3,580 ms | 31.1 | 30.1 | 30.8 | 309.6 | 22.1 tok/s |
 | Apple MLX (`4bit` / `8bit`) | ~3,300 ms | 32.9 / 16.9 | 30.1 / 17.0 | 31.4 / 17.3 | 346.4 / 315.2 | 22.7 / 14.4 |
 | `llama.cpp` (`Q4_K_M`+spec / `Q8_0`) | 0.9–1.8 s | 23.0 / 18.0 | 28.8 / 18.4 | 27.2 / 17.1 | 204.8 / 307.0 | 23.4 / 14.0 |
 | Mirai `uzu` (v0.7.5) | — | 76.0 | 78.4 | — | 364.2 | 34.1s wall |
@@ -79,7 +80,7 @@ bare service install --ollama-listen 127.0.0.1:11434
 Works out of the box with Open WebUI, Continue, Cline, LangChain, LlamaIndex, and the official Ollama Python/JS SDKs:
 
 - **Native speed, not a wrapper:** Direct bare-metal micro-VM execution with **87 ms** cold boot and automatic scale-to-zero when idle.
-- **Strictly local-first:** Zero account sign-ins, zero telemetry phone-home, zero silent proxying to hosted cloud tiers.
+- **Zero outbound telemetry:** Zero account sign-ins, zero analytics or phone-home requests (all traces & metrics stay strictly local in `~/.bared/`), and zero silent proxying to hosted cloud tiers.
 - **Hardened local runtime:** Loopback-only by default, unprivileged (`0700` data dir, `0600` control socket), zero-pickle `mmap` weight loading, and 1-process-per-VM isolation.
 - **Full `/api/*` parity:** `GET /` (`"Ollama is running"`), `/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/chat` (streaming NDJSON, tool calling, vision `images[]`, `think`), `/api/generate`, `/api/embed`, and `/api/embeddings`.
 
@@ -189,11 +190,12 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/<user>/<repo>:v
 
 ## Security & Transparency
 
-- **Signed & Apple-notarized macOS binaries:** All `darwin-arm64` release binaries (`bare`, `bared`, `bare-shim-hvf`, `bare-shim-inkling2`) are code-signed with an Apple **Developer ID Application** certificate (`--options runtime --timestamp`), **notarized by Apple**, and backed by SSH-signed `SHA256SUMS.sig` (verifiable against [`signing/allowed_signers`](signing/allowed_signers) and `github.com/tlpinney` SSH signing keys).
-- **Open-source CLI, daemon & Linux KVM shim:** `bare`, `bared`, `bare-spec`, `bare-store`, `bare-registry`, and `bare-shim-kvm` are 100% open-source Rust (`MIT OR Apache-2.0`) and can be built from source with `cargo build --release --workspace`. The Apple Silicon Metal inference shims (`bare-shim-hvf`, `bare-shim-inkling2`) are currently distributed as prebuilt signed binaries inside the `darwin-arm64` release tarball.
-- **Localhost-only & unprivileged:** No `sudo` required. `bared` restricts `~/.bared` (`0700`) and `~/.bared/bared.sock` (`0600`) to your user account and binds only `127.0.0.1:8080` (configurable or disableable via `--openai-listen ""`). The Apple Silicon shims bind loopback-only ephemeral ports and make **zero outbound network requests** (all Hugging Face / OCI pulls happen in open-source `bared`).
+- **100% open-source default build:** `bare`, `bared`, `bare-spec`, `bare-store`, `bare-registry`, `bare-shim-kvm`, and the tiny engines in `engines/` are 100% open-source (`MIT OR Apache-2.0`) and buildable from source with `cargo build --release --workspace`.
+- **Zero outbound telemetry:** `bare` and `bared` send zero analytics, crash reports, or usage telemetry. All diagnostics (`bare top`, `bare trace`, `/ui`) stay strictly local in `~/.bared/`; outbound network requests occur only when you explicitly pull/push a model image or run `bare update`.
+- **Signed & Apple-notarized macOS binaries:** Official `darwin-arm64` release binaries (`bare`, `bared`) are code-signed with an Apple **Developer ID Application** certificate (`--options runtime --timestamp`), **notarized by Apple**, and backed by SSH-signed `SHA256SUMS.sig` (verifiable against [`signing/allowed_signers`](signing/allowed_signers) and `github.com/tlpinney` SSH signing keys).
+- **Localhost-only & unprivileged:** No `sudo` required. `bared` restricts `~/.bared` (`0700`) and `~/.bared/bared.sock` (`0600`) to your user account and binds only `127.0.0.1:8080` (configurable or disableable via `--openai-listen ""`). Spawned engine processes bind loopback-only ephemeral ports and make **zero outbound network requests**.
 - **Zero-pickle model loading:** Model images are flat binary tensor files (`mmap`'d raw weights) + JSON `tokenizer.json` — no Python runtime and no `pickle` deserialization.
-- **No `curl | sh` required:** Prefer manual verification? Download any archive and `SHA256SUMS` directly from [GitHub Releases](https://github.com/tlpinney/runbare/releases), verify `shasum -a 256 -c`, and place `bare` in `~/.local/bin` and `bared` + shims in `~/.local/libexec/runbare/`.
+- **No `curl | sh` required:** Prefer manual verification? Download any archive and `SHA256SUMS` directly from [GitHub Releases](https://github.com/tlpinney/runbare/releases), verify `shasum -a 256 -c`, and place `bare` in `~/.local/bin` and `bared` in `~/.local/libexec/runbare/`.
 
 ## License
 
