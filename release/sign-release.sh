@@ -90,6 +90,33 @@ if [ -e "$archive" ]; then
   rm -rf "$work"
 fi
 
+linux_amd64_shims_dir="${RUNBARE_LINUX_AMD64_SHIMS_DIR:-$HOME/.local/libexec/runbare-linux-amd64}"
+linux_archive="$tmp/runbare-linux-amd64.tar.gz"
+if [ -e "$linux_archive" ] && [ -d "$linux_amd64_shims_dir" ]; then
+  name="runbare-linux-amd64"
+  work="$tmp/linux-amd64"
+  mkdir -p "$work"
+  tar xzf "$linux_archive" -C "$work"
+  bundled=0
+  for shim in bare-shim-qwen4; do
+    if [ ! -f "$work/$name/$shim" ] && [ -f "$linux_amd64_shims_dir/$shim" ]; then
+      echo "Bundling $shim from $linux_amd64_shims_dir into $name"
+      cp "$linux_amd64_shims_dir/$shim" "$work/$name/$shim"
+      chmod +x "$work/$name/$shim"
+      bundled=1
+    fi
+  done
+  if [ "$bundled" = 1 ]; then
+    rm "$linux_archive"
+    (cd "$work" && COPYFILE_DISABLE=1 tar czf "$linux_archive" "$name")
+    (cd "$tmp" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256" \
+      && grep -v "  $name.tar.gz\$" SHA256SUMS > SHA256SUMS.new \
+      && cat "$name.tar.gz.sha256" >> SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
+    upload="$upload $linux_archive $tmp/$name.tar.gz.sha256"
+  fi
+  rm -rf "$work"
+fi
+
 (cd "$tmp" && shasum -a 256 -c SHA256SUMS)
 
 echo "Signing SHA256SUMS for $tag with $key"
