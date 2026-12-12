@@ -478,6 +478,78 @@ struct Nemotron3Engine {
         return out;
     }
 
+    // Independent multi-sequence batched step (B <= 8 concurrent streams, 1 token per stream)
+    std::vector<int32_t> forward_batched_step(
+        const std::vector<int32_t>& toks,
+        uint32_t seqPos,
+        uint32_t batchCtx,
+        const std::vector<void*>& convPools,
+        const std::vector<float*>& ssmPools,
+        const std::vector<void*>& kPools,
+        const std::vector<void*>& vPools,
+        bool computeLogits)
+    {
+        uint32_t B = (uint32_t)toks.size();
+        rb_nem3_memcpy_h2d(d_ids, toks.data(), B * sizeof(int32_t));
+        rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
+
+        for (uint32_t l = 0; l < NLAYERS; ++l) {
+            const auto& lw = layers[l];
+            rb_nem3_rmsnorm_bf16(d_H, lw.norm, d_norm, B, D, EPS);
+            if (lw.type == 'M') {
+                int mi = mambaIdx[l];
+                run_linear(lw.in_proj, d_norm, d_m_in, B, MAMBA_IN_DIM, D);
+                rb_nem3_mamba2_conv1d_silu_batched(d_m_in, lw.conv_w, lw.conv_b, convPools[mi], d_m_xbc,
+                                                   B, MAMBA_IN_DIM, MAMBA_D_INNER, MAMBA_CONV_DIM, MAMBA_CONV_K);
+                rb_nem3_mamba2_ssm_gated_norm_batched(d_m_in, d_m_xbc, lw.A_log, lw.D, lw.dt_bias, lw.m_norm,
+                                                      ssmPools[mi], d_m_ytmp, d_m_y,
+                                                      B, MAMBA_IN_DIM, MAMBA_H, MAMBA_P, MAMBA_N, MAMBA_G,
+                                                      DT_MIN, EPS);
+                run_linear(lw.out_proj, d_m_y, d_delta, B, D, MAMBA_D_INNER);
+                rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+            } else if (lw.type == 'E') {
+                rb_nem3_router_topk(lw.gate_w, lw.gate_bias, d_norm, d_topk_ids, d_topk_wts,
+                                    B, MOE_E, D, MOE_TOPK, MOE_SCALE);
+                run_linear(lw.fc1, d_norm, d_z, B, MOE_L, D);
+                rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                           d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
+                rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                             d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                             B, MOE_TOPK, MOE_L, MOE_I);
+                run_linear(lw.fc2, d_z_out, d_delta, B, D, MOE_L);
+                run_linear(lw.sh_up, d_norm, d_sh_inter, B, MOE_SH_I, D);
+                rb_nem3_relu2_bf16(d_sh_inter, B * MOE_SH_I);
+                run_linear(lw.sh_dn, d_sh_inter, d_sh_out, B, D, MOE_SH_I);
+                rb_nem3_residual_add_bf16(d_delta, d_sh_out, B * D);
+                rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+            } else if (lw.type == '*') {
+                int ai = attnIdx[l];
+                run_linear(lw.q_proj, d_norm, d_q, B, D, D);
+                run_linear(lw.k_proj, d_norm, d_k, B, ATTN_HKV * ATTN_HD, D);
+                run_linear(lw.v_proj, d_norm, d_v, B, ATTN_HKV * ATTN_HD, D);
+                rb_nem3_kv_append_batched(d_k, d_v, kPools[ai], vPools[ai], seqPos, B, batchCtx, ATTN_HKV, ATTN_HD);
+                rb_nem3_attn_nope_gqa_batched(d_q, kPools[ai], vPools[ai], d_ao, seqPos, B, batchCtx, ATTN_HQ, ATTN_HKV, ATTN_HD);
+                run_linear(lw.o_proj, d_ao, d_delta, B, D, D);
+                rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+            }
+        }
+
+        std::vector<int32_t> out(B, 0);
+        if (!computeLogits) {
+            rb_nem3_sync();
+            return out;
+        }
+        rb_nem3_rmsnorm_bf16(d_H, normFW, d_norm, B, D, EPS);
+        if (lmHead.kind == nem3_cache::KIND_FP8) {
+            rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+        } else {
+            rb_nem3_lm_head_bf16_argmax(lmHead.w, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+        }
+        rb_nem3_sync();
+        rb_nem3_memcpy_d2h(out.data(), d_outIds, B * sizeof(int32_t));
+        return out;
+    }
+
     // Speculative verify: runs B<=4 tokens, writes post-step Mamba states into alt ring slots,
     // returns all B predicted next tokens. Call commit_verify(acceptedCount) to pointer-swap!
     std::vector<int32_t> forward_verify(const std::vector<int32_t>& toks) {
@@ -654,7 +726,7 @@ struct Nemotron3Engine {
 
 int main(int argc, char** argv) {
     std::string cachePath, mtpPath, tokPath, prompt, unixSock;
-    int benchN = 0, maxTokens = 128, draftK = 2;
+    int benchN = 0, benchBatch = 0, maxTokens = 128, draftK = 2;
     uint32_t ctxCap = 8192;
 
     for (int i = 1; i < argc; ++i) {
@@ -666,6 +738,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--unix-sock" && i + 1 < argc) unixSock = argv[++i];
         else if (a == "--bench" && i + 1 < argc) benchN = atoi(argv[++i]);
+        else if (a == "--bench-batch" && i + 1 < argc) benchBatch = atoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) maxTokens = atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) ctxCap = (uint32_t)atoi(argv[++i]);
     }
@@ -689,6 +762,86 @@ int main(int argc, char** argv) {
     fprintf(stderr, "[runbare-nemotron3-cuda] Booted %.2f GiB cache on %s in %.1f ms (ctx=%u, M=%u, A=%u)\n",
             (double)engine.weightBytes / (1024.0 * 1024.0 * 1024.0),
             devName, bootMs, ctxCap, engine.numMamba, engine.numAttn);
+
+    if (benchBatch >= 2 && benchBatch <= 8) {
+        uint32_t B = (uint32_t)benchBatch;
+        uint32_t batchCtx = 512;
+        std::vector<void*> convPools(engine.numMamba, nullptr);
+        std::vector<float*> ssmPools(engine.numMamba, nullptr);
+        std::vector<void*> kPools(engine.numAttn, nullptr);
+        std::vector<void*> vPools(engine.numAttn, nullptr);
+        size_t convBytes = (size_t)B * Nemotron3Engine::MAMBA_CONV_DIM * (Nemotron3Engine::MAMBA_CONV_K - 1) * 2;
+        size_t ssmBytes  = (size_t)B * Nemotron3Engine::MAMBA_D_INNER * Nemotron3Engine::MAMBA_N * sizeof(float);
+        size_t kvBytes   = (size_t)B * batchCtx * Nemotron3Engine::ATTN_HKV * Nemotron3Engine::ATTN_HD * 2;
+        for (uint32_t m = 0; m < engine.numMamba; ++m) {
+            convPools[m] = rb_nem3_alloc_device(convBytes);
+            rb_nem3_memset(convPools[m], 0, convBytes);
+            ssmPools[m] = (float*)rb_nem3_alloc_device(ssmBytes);
+            rb_nem3_memset(ssmPools[m], 0, ssmBytes);
+        }
+        for (uint32_t a = 0; a < engine.numAttn; ++a) {
+            kPools[a] = rb_nem3_alloc_device(kvBytes);
+            vPools[a] = rb_nem3_alloc_device(kvBytes);
+        }
+
+        const char* basePrompts[8] = {
+            "What is 17 * 23? Show steps briefly.",
+            "Write a Python LRU cache class using OrderedDict.",
+            "Explain why Mamba-2 uses constant memory per token.",
+            "List 3 benefits of NVFP4 quantization on Blackwell.",
+            "Write a Rust function to reverse a linked list.",
+            "What is the capital of France and its population?",
+            "Summarize how speculative decoding preserves exact outputs.",
+            "Write a SQL query to find duplicate email addresses."
+        };
+        std::vector<std::vector<int32_t>> seqs(B);
+        size_t minLen = 1e9;
+        Qwen4Tokenizer* ptok = !tokPath.empty() ? new Qwen4Tokenizer(tokPath) : nullptr;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (ptok) {
+                std::string chat = std::string("<s><|im_start|>user\n") + basePrompts[b] + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+                auto enc = ptok->encode(chat);
+                seqs[b].assign(enc.begin(), enc.end());
+            } else {
+                seqs[b].assign(24, 100 + (int32_t)b);
+            }
+            if (seqs[b].size() < minLen) minLen = seqs[b].size();
+        }
+        // Align prompt length for lockstep batched prefill
+        std::vector<int32_t> curToks(B, 0);
+        double tpf0 = now_ms();
+        for (size_t t = 0; t < minLen; ++t) {
+            std::vector<int32_t> stepIn(B);
+            for (uint32_t b = 0; b < B; ++b) stepIn[b] = seqs[b][t];
+            curToks = engine.forward_batched_step(stepIn, (uint32_t)t, batchCtx, convPools, ssmPools, kPools, vPools, t + 1 == minLen);
+        }
+        double pfMs = now_ms() - tpf0;
+
+        uint32_t decSteps = (uint32_t)maxTokens;
+        std::vector<std::vector<int32_t>> outs(B);
+        double td0 = now_ms();
+        for (uint32_t s = 0; s < decSteps; ++s) {
+            for (uint32_t b = 0; b < B; ++b) outs[b].push_back(curToks[b]);
+            if (s + 1 < decSteps) {
+                curToks = engine.forward_batched_step(curToks, (uint32_t)(minLen + s), batchCtx, convPools, ssmPools, kPools, vPools, true);
+            }
+        }
+        double decMs = now_ms() - td0;
+        double stepsDone = (double)std::max(1u, decSteps - 1);
+        double perUserTps = stepsDone / (decMs * 1e-3);
+        double aggTps = perUserTps * (double)B;
+        fprintf(stderr, "[bench-batch B=%u] prefill=%u x %zu tok in %.1f ms | decode=%u steps (%u agg tok) in %.1f ms -> %.2f tok/s per user | %.1f AGGREGATE tok/s\n",
+                B, B, minLen, pfMs, decSteps, B * decSteps, decMs, perUserTps, aggTps);
+        if (ptok) {
+            for (uint32_t b : {0u, B - 1}) {
+                std::string txt;
+                for (int32_t tid : outs[b]) txt += ptok->decodeTokenBytes(tid, true);
+                fprintf(stderr, "  [stream %u] %s\n", b, txt.substr(0, 120).c_str());
+            }
+            delete ptok;
+        }
+        return 0;
+    }
 
     if (benchN > 0) {
         double tmp = 0;

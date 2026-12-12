@@ -98,6 +98,29 @@ void rb_nem3_lm_head_fp8_argmax(
     float* part_val, int32_t* part_idx, int32_t* out_ids,
     uint32_t B, uint32_t V, uint32_t D, uint32_t num_tg);
 
+// Multi-sequence independent batched Mamba-2 & NoPE GQA Attention (B <= 8 concurrent streams)
+void rb_nem3_mamba2_conv1d_silu_batched(
+    const void* in_proj_bf16, const void* conv_w_bf16, const void* conv_b_bf16,
+    void* conv_state_pool, void* xbc_out_bf16,
+    uint32_t B, uint32_t total_in_dim, uint32_t d_inner, uint32_t conv_dim, uint32_t conv_k);
+
+void rb_nem3_mamba2_ssm_gated_norm_batched(
+    const void* in_proj_bf16, const void* xbc_bf16,
+    const void* A_log_bf16, const void* D_bf16, const void* dt_bias_bf16,
+    const void* norm_w_bf16, float* ssm_state_pool, void* y_tmp_f32, void* y_out_bf16,
+    uint32_t B, uint32_t total_in_dim, uint32_t H, uint32_t P, uint32_t N, uint32_t G,
+    float dt_min, float eps);
+
+void rb_nem3_kv_append_batched(
+    const void* k_in_bf16, const void* v_in_bf16,
+    void* k_cache_pool, void* v_cache_pool,
+    uint32_t pos, uint32_t B, uint32_t ctx_len, uint32_t Hkv, uint32_t Hd);
+
+void rb_nem3_attn_nope_gqa_batched(
+    const void* q_bf16, const void* k_cache_pool, const void* v_cache_pool,
+    void* out_bf16, uint32_t pos, uint32_t B, uint32_t ctx_len,
+    uint32_t Hq, uint32_t Hkv, uint32_t Hd);
+
 #ifdef __cplusplus
 }
 #endif
