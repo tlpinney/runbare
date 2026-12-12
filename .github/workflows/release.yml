@@ -161,6 +161,7 @@ jobs:
               --draft \
               artifacts/*.tar.gz artifacts/*.deb artifacts/*.sha256 artifacts/SHA256SUMS \
               --title "runbare $TAG" \
+              --notes "**100% Open Source (\`MIT OR Apache-2.0\`) — Zero Closed Binaries.** Every binary in this release (\`bare\`, \`bared\`, \`bare-shim-hvf\`, \`bare-shim-gguf\`, \`bare-shim-kvm\`) is built directly from public source in this repository. Zero outbound telemetry, drop-in Ollama API compatible (\`--ollama-listen\` + \`bare import --from-ollama\`)." \
               --generate-notes
           fi
           echo "Drafted $TAG; sign, notarize, and publish with: release/sign-release.sh $TAG"
