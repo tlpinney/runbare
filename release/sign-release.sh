@@ -33,7 +33,7 @@ trap cleanup EXIT
 draft="$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)"
 [ "$draft" = true ] || { echo "$tag is not a draft release; refusing to change it" >&2; exit 1; }
 
-gh release download "$tag" --repo "$repo" --dir "$tmp" --pattern '*.tar.gz' --pattern SHA256SUMS
+gh release download "$tag" --repo "$repo" --dir "$tmp" --pattern '*.tar.gz' --pattern '*.deb' --pattern SHA256SUMS
 (cd "$tmp" && shasum -a 256 -c SHA256SUMS)
 
 upload=""
@@ -54,7 +54,7 @@ if [ -e "$archive" ]; then
     fi
   done
 
-  for bin_name in bare bared bare-shim-hvf bare-shim-inkling2; do
+  for bin_name in bare bared bare-archive bare-shim-hvf bare-shim-inkling2; do
     bin="$work/$name/$bin_name"
     [ -f "$bin" ] || continue
     echo "Signing $bin_name as $identity"
