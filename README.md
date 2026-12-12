@@ -2,19 +2,17 @@
 
 A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)** — zero Docker, zero Python, **87 ms** cold boot, **2.5–3.8×** faster decode than `llama.cpp` & Apple MLX on Apple Silicon, and **drop-in Ollama, OpenAI, and Anthropic API compatibility**.
 
-![Cold Boot-to-Decode Race: runbare vs llama.cpp vs Apple MLX](docs/boot-to-decode.gif)
+![Cold Boot-to-Decode Race: runbare vs llama.cpp vs Apple MLX vs Ollama](docs/boot-to-decode.gif)
 
 ## Benchmarks (Apple M3 · Qwen3-4B-Instruct-2507 · 32K ctx)
 
 | Engine | Cold Boot | Prose | Code | Math | PP512 | 5.5K ctx |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`runbare` (`Q4M3` + EAGLE-3)** | **87 ms** | **58.2 (61.2)** | **82.3** | **103.3** | **374.2** | **34.4 tok/s** |
-| Ollama v0.40.11 (`Q4_K_M`) | ~3,580 ms | 31.1 | 30.1 | 30.8 | 309.6 | 22.1 tok/s |
-| Apple MLX (`4bit` / `8bit`) | ~3,300 ms | 32.9 / 16.9 | 30.1 / 17.0 | 31.4 / 17.3 | 346.4 / 315.2 | 22.7 / 14.4 |
 | `llama.cpp` (`Q4_K_M`+spec / `Q8_0`) | 0.9–1.8 s | 23.0 / 18.0 | 28.8 / 18.4 | 27.2 / 17.1 | 204.8 / 307.0 | 23.4 / 14.0 |
+| Apple MLX (`4bit` / `8bit`) | ~3,300 ms | 32.9 / 16.9 | 30.1 / 17.0 | 31.4 / 17.3 | 346.4 / 315.2 | 22.7 / 14.4 |
+| Ollama v0.40.11 (`Q4_K_M`) | ~3,580 ms | 31.1 | 30.1 | 30.8 | 309.6 | 22.1 tok/s |
 | Mirai `uzu` (v0.7.5) | — | 76.0 | 78.4 | — | 364.2 | 34.1s wall |
-
-Also supports Thinking Machines' **`Inkling-2-Mini`** (`26.4B` MoE / `3.4B` active, Apache-2.0) running on a base **16 GB Mac** (`280 ms` warm TTFT w/ KV prefix cache, `~31 tok/s` CLI) and **60.8 tok/s** (`64.7 tok/s` code) on NVIDIA L4 (`+17.5%` decode / `5.3×` faster startup vs `llama.cpp`).
 
 ## Quickstart
 
@@ -47,7 +45,7 @@ bare service status
 # List curated models you can pull by short alias
 bare models
 
-# Pull Qwen3-4B (2.6 GiB, 32K ctx) or Inkling-2-Mini (8.9 GiB, 26.4B MoE)
+# Pull Qwen3-4B (2.6 GiB, 32K ctx)
 bare pull qwen3-4b
 
 # Reproduce TTFT, decode, and prefill benchmarks on your own machine
@@ -143,11 +141,11 @@ source <(bare completions bash)
 
 ## Pi Coding Agent Integration (`pi-runbare`)
 
-Use local `runbare` models (`inkling-2-mini`, `qwen3-4b`, and any pulled image) directly inside [Pi](https://pi.dev) with [**`pi-runbare`**](https://github.com/tlpinney/pi-runbare):
+Use local `runbare` models (`qwen3-4b` and any pulled image) directly inside [Pi](https://pi.dev) with [**`pi-runbare`**](https://github.com/tlpinney/pi-runbare):
 
 ```bash
 pi install git:github.com/tlpinney/pi-runbare
-pi --provider runbare --model inkling-2-mini
+pi --provider runbare --model qwen3-4b
 ```
 
 ## Building from Source (Rust 1.85+)
@@ -159,6 +157,9 @@ cargo build --release --workspace
 
 mkdir -p ~/.local/bin
 cp target/release/bare target/release/bared ~/.local/bin/
+# On macOS (Apple Silicon), also build & install the open-source Qwen3-4B HVF/Metal engine:
+make -C engines/qwen3_hvf install
+
 # On Linux, also install the KVM shim:
 cp target/release/bare-shim-kvm ~/.local/bin/ 2>/dev/null || true
 ```
@@ -190,12 +191,11 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/<user>/<repo>:v
 
 ## Security & Transparency
 
-- **100% open-source default build:** `bare`, `bared`, `bare-spec`, `bare-store`, `bare-registry`, `bare-shim-kvm`, and the tiny engines in `engines/` are 100% open-source (`MIT OR Apache-2.0`) and buildable from source with `cargo build --release --workspace`.
+- **100% open-source default build:** `bare`, `bared`, `bare-spec`, `bare-store`, `bare-registry`, `bare-shim-kvm`, `engines/qwen3_hvf` (`bare-shim-hvf`), `engines/qwen3_embed`, and the engine host runtimes in `engines/` are 100% open-source (`MIT OR Apache-2.0`) and buildable from source.
 - **Zero outbound telemetry:** `bare` and `bared` send zero analytics, crash reports, or usage telemetry. All diagnostics (`bare top`, `bare trace`, `/ui`) stay strictly local in `~/.bared/`; outbound network requests occur only when you explicitly pull/push a model image or run `bare update`.
 - **Signed & Apple-notarized macOS binaries:** Official `darwin-arm64` release binaries (`bare`, `bared`) are code-signed with an Apple **Developer ID Application** certificate (`--options runtime --timestamp`), **notarized by Apple**, and backed by SSH-signed `SHA256SUMS.sig` (verifiable against [`signing/allowed_signers`](signing/allowed_signers) and `github.com/tlpinney` SSH signing keys).
 - **Localhost-only & unprivileged:** No `sudo` required. `bared` restricts `~/.bared` (`0700`) and `~/.bared/bared.sock` (`0600`) to your user account and binds only `127.0.0.1:8080` (configurable or disableable via `--openai-listen ""`). Spawned engine processes bind loopback-only ephemeral ports and make **zero outbound network requests**.
 - **Zero-pickle model loading:** Model images are flat binary tensor files (`mmap`'d raw weights) + JSON `tokenizer.json` — no Python runtime and no `pickle` deserialization.
-- **No `curl | sh` required:** Prefer manual verification? Download any archive and `SHA256SUMS` directly from [GitHub Releases](https://github.com/tlpinney/runbare/releases), verify `shasum -a 256 -c`, and place `bare` in `~/.local/bin` and `bared` in `~/.local/libexec/runbare/`.
 
 ## License
 

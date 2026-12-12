@@ -3,12 +3,12 @@
 #   release/sign-release.sh v0.1.8
 #
 # Downloads the draft's archives and SHA256SUMS and checks every archive against it.
-# For macOS (darwin-arm64), bundles local Apple Silicon shims (bare-shim-hvf,
-# bare-shim-inkling2) if present in $RUNBARE_SHIMS_DIR (default ~/.local/libexec/runbare),
-# signs all binaries with the maintainer's Developer ID (preserving com.apple.security.hypervisor
-# on bare-shim-hvf), notarizes them with Apple via notarytool, repackages the tarball,
-# updates SHA256SUMS + runbare-darwin-arm64.tar.gz.sha256, signs SHA256SUMS with the
-# maintainer's SSH key (namespace runbare-release), verifies against both
+# For macOS (darwin-arm64), builds the open-source `bare-shim-hvf` from `engines/qwen3_hvf`
+# if not already in the archive, signs all open-source binaries (`bare`, `bared`,
+# `bare-archive`, `bare-shim-hvf` with `com.apple.security.hypervisor`) with the
+# maintainer's Developer ID, notarizes them with Apple via notarytool, repackages
+# the tarball, updates SHA256SUMS + runbare-darwin-arm64.tar.gz.sha256, signs SHA256SUMS
+# with the maintainer's SSH key (namespace runbare-release), verifies against both
 # signing/allowed_signers and GitHub's ssh_signing_keys, uploads, and publishes the release.
 #
 # CI never holds a signing key or Apple credentials.
@@ -21,7 +21,6 @@ signer="tlpinney"
 key="${RUNBARE_SIGNING_KEY:-$HOME/.ssh/id_ed25519}"
 identity="${RUNBARE_CODESIGN_IDENTITY:-Developer ID Application: Travis Pinney (7LATDFKMRT)}"
 notary_profile="${RUNBARE_NOTARY_PROFILE:-skycast-notary}"
-shims_dir="${RUNBARE_SHIMS_DIR:-$HOME/.local/libexec/runbare}"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
@@ -45,22 +44,22 @@ if [ -e "$archive" ]; then
   mkdir -p "$work"
   tar xzf "$archive" -C "$work"
 
-  # Bundle Apple Silicon shims if present locally and not already in the archive
-  for shim in bare-shim-hvf bare-shim-inkling2; do
-    if [ ! -f "$work/$name/$shim" ] && [ -f "$shims_dir/$shim" ]; then
-      echo "Bundling $shim from $shims_dir"
-      cp "$shims_dir/$shim" "$work/$name/$shim"
-      chmod +x "$work/$name/$shim"
-    fi
-  done
+  # Build & bundle open-source bare-shim-hvf from engines/qwen3_hvf if not already in the archive
+  if [ ! -f "$work/$name/bare-shim-hvf" ] && [ -d "$root/engines/qwen3_hvf" ]; then
+    echo "Building open-source bare-shim-hvf from engines/qwen3_hvf"
+    make -C "$root/engines/qwen3_hvf" build/bare-shim-hvf
+    cp "$root/engines/qwen3_hvf/build/bare-shim-hvf" "$work/$name/bare-shim-hvf"
+    strip -x "$work/$name/bare-shim-hvf"
+    chmod +x "$work/$name/bare-shim-hvf"
+  fi
 
-  for bin_name in bare bared bare-archive bare-shim-hvf bare-shim-inkling2; do
+  for bin_name in bare bared bare-archive bare-shim-hvf; do
     bin="$work/$name/$bin_name"
     [ -f "$bin" ] || continue
     echo "Signing $bin_name as $identity"
     if [ "$bin_name" = "bare-shim-hvf" ]; then
       codesign --force --options runtime --timestamp \
-        --entitlements "$root/release/hvf.entitlements" \
+        --entitlements "$root/engines/qwen3_hvf/entitlements.plist" \
         --sign "$identity" "$bin"
     else
       codesign --force --options runtime --timestamp \
@@ -87,33 +86,6 @@ if [ -e "$archive" ]; then
     && grep -v "  $name.tar.gz\$" SHA256SUMS > SHA256SUMS.new \
     && cat "$name.tar.gz.sha256" >> SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
   upload="$upload $archive $tmp/$name.tar.gz.sha256"
-  rm -rf "$work"
-fi
-
-linux_amd64_shims_dir="${RUNBARE_LINUX_AMD64_SHIMS_DIR:-$HOME/.local/libexec/runbare-linux-amd64}"
-linux_archive="$tmp/runbare-linux-amd64.tar.gz"
-if [ -e "$linux_archive" ] && [ -d "$linux_amd64_shims_dir" ]; then
-  name="runbare-linux-amd64"
-  work="$tmp/linux-amd64"
-  mkdir -p "$work"
-  tar xzf "$linux_archive" -C "$work"
-  bundled=0
-  for shim in bare-shim-qwen4; do
-    if [ ! -f "$work/$name/$shim" ] && [ -f "$linux_amd64_shims_dir/$shim" ]; then
-      echo "Bundling $shim from $linux_amd64_shims_dir into $name"
-      cp "$linux_amd64_shims_dir/$shim" "$work/$name/$shim"
-      chmod +x "$work/$name/$shim"
-      bundled=1
-    fi
-  done
-  if [ "$bundled" = 1 ]; then
-    rm "$linux_archive"
-    (cd "$work" && COPYFILE_DISABLE=1 tar czf "$linux_archive" "$name")
-    (cd "$tmp" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256" \
-      && grep -v "  $name.tar.gz\$" SHA256SUMS > SHA256SUMS.new \
-      && cat "$name.tar.gz.sha256" >> SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
-    upload="$upload $linux_archive $tmp/$name.tar.gz.sha256"
-  fi
   rm -rf "$work"
 fi
 

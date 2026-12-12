@@ -63,7 +63,7 @@ class Runbare < Formula
     bin.install "bare"
     runtime_dir = libexec/"runbare"
     runtime_dir.mkpath
-    %w[bared bare-shim-hvf bare-shim-inkling2 bare-shim-kvm].each do |helper|
+    %w[bared bare-shim-hvf bare-shim-kvm].each do |helper|
       runtime_dir.install helper if File.exist?(helper)
     end
     generate_completions_from_executable(bin/"bare", "completions")
