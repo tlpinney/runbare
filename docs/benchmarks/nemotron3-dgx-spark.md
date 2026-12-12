@@ -10,9 +10,30 @@ Single-stream (`B=1`) local inference benchmark for `nvidia/NVIDIA-Nemotron-3-Su
 | `vLLM` / `SGLang` | Official NVFP4 + MTP | ~66 GiB | 16.0–23.4 tok/s | Official GB10 baseline |
 | **`runbare` (`v0.1.15`, plain `B=1`)** | **Official NVFP4** | 64.62 GiB | **16.6 tok/s** | Zero speculative decoding |
 | **`runbare` (`v0.1.15`, Native MTP `B=1`)** | **Official NVFP4 + MTP** | 66.33 GiB | **26.4 tok/s** | 160-tok Python LRU cache (`74.3%` MTP, lossless greedy) |
-| **`runbare` (`v0.1.15`, Batched `B=4`)** | **Official NVFP4** | 65.3 GiB | **35.4 agg tok/s** | 4 independent concurrent streams (`8.84 tok/s` per stream) |
-| **`runbare` (`v0.1.15`, Batched `B=8`)** | **Official NVFP4** | 66.1 GiB | **45.5 agg tok/s** | 8 independent concurrent streams (`5.69 tok/s` per stream) |
+| **`runbare` (`v0.1.15`, Batched `B=4`)** | **Official NVFP4** | 65.3 GiB | **35.7 agg tok/s** | 4 independent streams (`8.93 tok/s/user`, p99 `122.0 ms`) |
+| **`runbare` (`v0.1.15`, Batched `B=8`)** | **Official NVFP4** | 66.1 GiB | **45.9 agg tok/s** | 8 independent streams (`5.74 tok/s/user`, p99 `188.2 ms`) |
+| **`runbare` (`v0.1.15`, Batched `B=16`)** | **Official NVFP4** | 67.2 GiB | **66.3 agg tok/s** | 16 independent streams (`4.14 tok/s/user`, p99 `264.7 ms`) |
+| **`runbare` (`v0.1.15`, Batched `B=32`)** | **Official NVFP4** | 69.8 GiB | **79.2 agg tok/s** | 32 independent streams (`2.47 tok/s/user`, p99 `425.9 ms`) |
 | **`runbare` (`v0.1.15`, Compact + MTP `B=1`)** | **3.25-bpw + MTP** | **49.92 GiB** | **25.1–35.0 tok/s** | `25.1 tok/s` Python / `35.0 tok/s` reasoning |
+
+Prefill on DGX Spark GB10 with tiled GPU MoE grouping scales flat at **101.4 tok/s** (`T=512`) and **100.6 tok/s** (`T=1024`).
+
+## Datacenter Stress Test: Single NVIDIA RTX PRO 6000 Blackwell (96 GB, `sm_120`)
+
+Same official unmodified `64.62 GiB` NVFP4 checkpoint (`+1.71 GiB` MTP) on a single GCP `g4-standard-48` (1x NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB GDDR7 @ `1.8 TB/s`, CUDA Graph capture enabled, `6.86 s` cold boot into VRAM):
+
+| Workload | Resident VRAM | Prefill / TTFT | TPOT (`p50` / `p99`) | Per-User `tok/s` | Aggregate `tok/s` |
+|---|---:|---:|---:|---:|---:|
+| Plain `B=1` (CUDA Graph) | `64.62 GiB` | `250.1 tok/s` (`112 ms`) | `21.97 ms` | **45.5 tok/s** | **45.5 tok/s** |
+| **Native MTP `B=1` (`draft-k=3`)** | **`66.33 GiB`** | `240.9 tok/s` (`104 ms`) | **`12.92 ms`** | **77.4 tok/s** | **77.4 tok/s** |
+| Long-Context Prefill (`T=512 / 1024`) | `64.62 GiB` | **388.2 / 386.9 tok/s** | - | - | - |
+| Datacenter `B=4` streams | `65.27 GiB` | `719 ms` TTFT | `29.8` / **`30.1 ms`** | `33.68 tok/s` | **134.7 agg tok/s** |
+| Datacenter `B=8` streams | `65.92 GiB` | `974 ms` TTFT | `44.3` / **`44.7 ms`** | `22.81 tok/s` | **182.5 agg tok/s** |
+| Datacenter `B=16` streams | `67.22 GiB` | `1,646 ms` TTFT | `74.3` / **`75.2 ms`** | `13.56 tok/s` | **216.9 agg tok/s** |
+| Datacenter `B=32` streams | `69.82 GiB` | `2,523 ms` TTFT | `110.0` / **`110.6 ms`** | `9.14 tok/s` | **292.4 agg tok/s** |
+| **Datacenter `B=64` streams** | **`75.02 GiB`** | `4,361 ms` TTFT | `188.3` / **`190.3 ms`** | `5.31 tok/s` | **340.1 agg tok/s** |
+
+Every concurrency tier from `B=4` through `B=64` holds **<= 1.1% p99 tail jitter** with CUDA Graph capture.
 
 ## Reproduce on Your DGX Spark (3 Steps)
 

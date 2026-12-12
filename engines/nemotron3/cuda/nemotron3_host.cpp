@@ -173,6 +173,21 @@ struct Nemotron3Engine {
     int32_t* d_partIdx = nullptr;
     int32_t* d_outIds = nullptr;
 
+    // CUDA Graph cache (eliminates ~500 host kernel launches/step)
+    bool useCudaGraph = true;
+    void* graphB1[RING_SLOTS] = {};
+    void* graphVerify[RING_SLOTS][5] = {};
+    void* graphBatched = nullptr;
+    uint32_t graphBatchedB = 0;
+
+    void clear_batched_graph() {
+        if (graphBatched) {
+            rb_nem3_graph_destroy(graphBatched);
+            graphBatched = nullptr;
+            graphBatchedB = 0;
+        }
+    }
+
     bool init(const std::string& cachePath, uint32_t ctx) {
         ctxCap = ctx;
         int fd = open(cachePath.c_str(), O_RDONLY);
@@ -221,6 +236,7 @@ struct Nemotron3Engine {
         }
         for (auto& w : workers) w.join();
         close(fd);
+        rb_nem3_prefetch_gpu(weightPool, weightBytes);
 
         std::unordered_map<std::string, nem3_cache::TensorEntry> emap;
         emap.reserve(entries.size() * 2);
@@ -327,6 +343,7 @@ struct Nemotron3Engine {
         d_partVal   = (float*)rb_nem3_alloc_device((size_t)MAX_B * NUM_LM_TG * sizeof(float));
         d_partIdx   = (int32_t*)rb_nem3_alloc_device((size_t)MAX_B * NUM_LM_TG * sizeof(int32_t));
         d_outIds    = (int32_t*)rb_nem3_alloc_device((size_t)MAX_B * sizeof(int32_t));
+        rb_nem3_ensure_scratch(MAX_B, MOE_L);
 
         reset();
         return true;
@@ -356,6 +373,7 @@ struct Nemotron3Engine {
             off += (size_t)n;
         }
         close(fd);
+        rb_nem3_prefetch_gpu(mtpPool, mtpBytes);
 
         std::unordered_map<std::string, nem3_cache::TensorEntry> emap;
         for (const auto& e : entries) emap[e.name] = e;
@@ -415,6 +433,71 @@ struct Nemotron3Engine {
     int32_t forward_chunk(const std::vector<int32_t>& toks, bool computeLastLogit) {
         uint32_t B = (uint32_t)toks.size();
         rb_nem3_memcpy_h2d(d_ids, toks.data(), B * sizeof(int32_t));
+
+        if (useCudaGraph && B == 1 && computeLastLogit) {
+            uint32_t cs = curSlot[0];
+            rb_nem3_set_pos(pos);
+            if (!graphB1[cs]) {
+                rb_nem3_graph_begin();
+                rb_nem3_embed_bf16(embedW, d_ids, d_H, 1, D);
+                for (uint32_t l = 0; l < NLAYERS; ++l) {
+                    const auto& lw = layers[l];
+                    rb_nem3_rmsnorm_bf16(d_H, lw.norm, d_norm, 1, D, EPS);
+                    if (lw.type == 'M') {
+                        int mi = mambaIdx[l];
+                        size_t si = (size_t)mi * RING_SLOTS + curSlot[mi];
+                        run_linear(lw.in_proj, d_norm, d_m_in, 1, MAMBA_IN_DIM, D);
+                        rb_nem3_mamba2_conv1d_silu(d_m_in, lw.conv_w, lw.conv_b, convRing[si], d_m_xbc,
+                                                   1, MAMBA_IN_DIM, MAMBA_D_INNER, MAMBA_CONV_DIM, MAMBA_CONV_K);
+                        rb_nem3_mamba2_ssm_gated_norm(d_m_in, d_m_xbc, lw.A_log, lw.D, lw.dt_bias, lw.m_norm,
+                                                      ssmRing[si], d_m_ytmp, d_m_y,
+                                                      1, MAMBA_IN_DIM, MAMBA_H, MAMBA_P, MAMBA_N, MAMBA_G,
+                                                      DT_MIN, EPS);
+                        run_linear(lw.out_proj, d_m_y, d_delta, 1, D, MAMBA_D_INNER);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, D);
+                    } else if (lw.type == 'E') {
+                        rb_nem3_router_topk(lw.gate_w, lw.gate_bias, d_norm, d_topk_ids, d_topk_wts,
+                                            1, MOE_E, D, MOE_TOPK, MOE_SCALE);
+                        run_linear(lw.fc1, d_norm, d_z, 1, MOE_L, D);
+                        rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                                   d_z, d_topk_ids, d_moe_inter, 1, MOE_TOPK, MOE_I, MOE_L);
+                        rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                                     d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                                     1, MOE_TOPK, MOE_L, MOE_I);
+                        run_linear(lw.fc2, d_z_out, d_delta, 1, D, MOE_L);
+                        run_linear(lw.sh_up, d_norm, d_sh_inter, 1, MOE_SH_I, D);
+                        rb_nem3_relu2_bf16(d_sh_inter, MOE_SH_I);
+                        run_linear(lw.sh_dn, d_sh_inter, d_sh_out, 1, D, MOE_SH_I);
+                        rb_nem3_residual_add_bf16(d_delta, d_sh_out, D);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, D);
+                    } else if (lw.type == '*') {
+                        int ai = attnIdx[l];
+                        run_linear(lw.q_proj, d_norm, d_q, 1, D, D);
+                        run_linear(lw.k_proj, d_norm, d_k, 1, ATTN_HKV * ATTN_HD, D);
+                        run_linear(lw.v_proj, d_norm, d_v, 1, ATTN_HKV * ATTN_HD, D);
+                        rb_nem3_kv_append_bf16_dpos(d_k, d_v, kCaches[ai], vCaches[ai], 1, ATTN_HKV, ATTN_HD);
+                        rb_nem3_attn_nope_gqa_bf16_dpos(d_q, kCaches[ai], vCaches[ai], d_ao, 1, ATTN_HQ, ATTN_HKV, ATTN_HD);
+                        run_linear(lw.o_proj, d_ao, d_delta, 1, D, D);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, D);
+                    }
+                }
+                rb_nem3_rmsnorm_bf16(d_H, normFW, d_norm, 1, D, EPS);
+                if (hasMtp) rb_nem3_memcpy_d2d_async(d_lastH, d_norm, (size_t)D * 2);
+                if (lmHead.kind == nem3_cache::KIND_FP8) {
+                    rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
+                } else {
+                    rb_nem3_lm_head_bf16_argmax(lmHead.w, d_norm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
+                }
+                graphB1[cs] = rb_nem3_graph_end();
+            }
+            rb_nem3_graph_launch(graphB1[cs]);
+            pos += 1;
+            rb_nem3_sync();
+            int32_t out = 0;
+            rb_nem3_memcpy_d2h(&out, d_outIds, sizeof(int32_t));
+            return out;
+        }
+
         rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
 
         for (uint32_t l = 0; l < NLAYERS; ++l) {
@@ -465,8 +548,8 @@ struct Nemotron3Engine {
             return 0;
         }
         uint8_t* lastH = (uint8_t*)d_H + (size_t)(B - 1) * D * 2;
-        if (hasMtp) rb_nem3_memcpy_d2d(d_lastH, lastH, (size_t)D * 2);
         rb_nem3_rmsnorm_bf16(lastH, normFW, d_norm, 1, D, EPS);
+        if (hasMtp) rb_nem3_memcpy_d2d(d_lastH, d_norm, (size_t)D * 2);
         if (lmHead.kind == nem3_cache::KIND_FP8) {
             rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
         } else {
@@ -478,7 +561,7 @@ struct Nemotron3Engine {
         return out;
     }
 
-    // Independent multi-sequence batched step (B <= 8 concurrent streams, 1 token per stream)
+    // Independent multi-sequence batched step (B <= 64 concurrent streams, 1 token per stream)
     std::vector<int32_t> forward_batched_step(
         const std::vector<int32_t>& toks,
         uint32_t seqPos,
@@ -491,6 +574,69 @@ struct Nemotron3Engine {
     {
         uint32_t B = (uint32_t)toks.size();
         rb_nem3_memcpy_h2d(d_ids, toks.data(), B * sizeof(int32_t));
+
+        if (useCudaGraph && computeLogits) {
+            rb_nem3_set_pos(seqPos);
+            if (!graphBatched || graphBatchedB != B) {
+                clear_batched_graph();
+                rb_nem3_graph_begin();
+                rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
+                for (uint32_t l = 0; l < NLAYERS; ++l) {
+                    const auto& lw = layers[l];
+                    rb_nem3_rmsnorm_bf16(d_H, lw.norm, d_norm, B, D, EPS);
+                    if (lw.type == 'M') {
+                        int mi = mambaIdx[l];
+                        run_linear(lw.in_proj, d_norm, d_m_in, B, MAMBA_IN_DIM, D);
+                        rb_nem3_mamba2_conv1d_silu_batched(d_m_in, lw.conv_w, lw.conv_b, convPools[mi], d_m_xbc,
+                                                           B, MAMBA_IN_DIM, MAMBA_D_INNER, MAMBA_CONV_DIM, MAMBA_CONV_K);
+                        rb_nem3_mamba2_ssm_gated_norm_batched(d_m_in, d_m_xbc, lw.A_log, lw.D, lw.dt_bias, lw.m_norm,
+                                                              ssmPools[mi], d_m_ytmp, d_m_y,
+                                                              B, MAMBA_IN_DIM, MAMBA_H, MAMBA_P, MAMBA_N, MAMBA_G,
+                                                              DT_MIN, EPS);
+                        run_linear(lw.out_proj, d_m_y, d_delta, B, D, MAMBA_D_INNER);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                    } else if (lw.type == 'E') {
+                        rb_nem3_router_topk(lw.gate_w, lw.gate_bias, d_norm, d_topk_ids, d_topk_wts,
+                                            B, MOE_E, D, MOE_TOPK, MOE_SCALE);
+                        run_linear(lw.fc1, d_norm, d_z, B, MOE_L, D);
+                        rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                                   d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
+                        rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                                     d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                                     B, MOE_TOPK, MOE_L, MOE_I);
+                        run_linear(lw.fc2, d_z_out, d_delta, B, D, MOE_L);
+                        run_linear(lw.sh_up, d_norm, d_sh_inter, B, MOE_SH_I, D);
+                        rb_nem3_relu2_bf16(d_sh_inter, B * MOE_SH_I);
+                        run_linear(lw.sh_dn, d_sh_inter, d_sh_out, B, D, MOE_SH_I);
+                        rb_nem3_residual_add_bf16(d_delta, d_sh_out, B * D);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                    } else if (lw.type == '*') {
+                        int ai = attnIdx[l];
+                        run_linear(lw.q_proj, d_norm, d_q, B, D, D);
+                        run_linear(lw.k_proj, d_norm, d_k, B, ATTN_HKV * ATTN_HD, D);
+                        run_linear(lw.v_proj, d_norm, d_v, B, ATTN_HKV * ATTN_HD, D);
+                        rb_nem3_kv_append_batched_dpos(d_k, d_v, kPools[ai], vPools[ai], B, batchCtx, ATTN_HKV, ATTN_HD);
+                        rb_nem3_attn_nope_gqa_batched_dpos(d_q, kPools[ai], vPools[ai], d_ao, B, batchCtx, ATTN_HQ, ATTN_HKV, ATTN_HD);
+                        run_linear(lw.o_proj, d_ao, d_delta, B, D, D);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                    }
+                }
+                rb_nem3_rmsnorm_bf16(d_H, normFW, d_norm, B, D, EPS);
+                if (lmHead.kind == nem3_cache::KIND_FP8) {
+                    rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+                } else {
+                    rb_nem3_lm_head_bf16_argmax(lmHead.w, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+                }
+                graphBatched = rb_nem3_graph_end();
+                graphBatchedB = B;
+            }
+            rb_nem3_graph_launch(graphBatched);
+            rb_nem3_sync();
+            std::vector<int32_t> out(B, 0);
+            rb_nem3_memcpy_d2h(out.data(), d_outIds, B * sizeof(int32_t));
+            return out;
+        }
+
         rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
 
         for (uint32_t l = 0; l < NLAYERS; ++l) {
@@ -555,6 +701,78 @@ struct Nemotron3Engine {
     std::vector<int32_t> forward_verify(const std::vector<int32_t>& toks) {
         uint32_t B = (uint32_t)toks.size();
         rb_nem3_memcpy_h2d(d_ids, toks.data(), B * sizeof(int32_t));
+
+        if (useCudaGraph && B >= 1 && B <= 4) {
+            uint32_t cs0 = curSlot[0];
+            rb_nem3_set_pos(pos);
+            if (!graphVerify[cs0][B]) {
+                rb_nem3_graph_begin();
+                rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
+                for (uint32_t l = 0; l < NLAYERS; ++l) {
+                    const auto& lw = layers[l];
+                    rb_nem3_rmsnorm_bf16(d_H, lw.norm, d_norm, B, D, EPS);
+                    if (lw.type == 'M') {
+                        int mi = mambaIdx[l];
+                        uint32_t cs = curSlot[mi];
+                        void* convOuts[4];
+                        float* ssmOuts[4];
+                        for (uint32_t t = 0; t < B; ++t) {
+                            uint32_t ns = (cs + 1 + t) % RING_SLOTS;
+                            convOuts[t] = convRing[(size_t)mi * RING_SLOTS + ns];
+                            ssmOuts[t]  = ssmRing[(size_t)mi * RING_SLOTS + ns];
+                        }
+                        run_linear(lw.in_proj, d_norm, d_m_in, B, MAMBA_IN_DIM, D);
+                        rb_nem3_mamba2_conv1d_silu_roll(d_m_in, lw.conv_w, lw.conv_b,
+                                                        convRing[(size_t)mi * RING_SLOTS + cs], convOuts, d_m_xbc,
+                                                        B, MAMBA_IN_DIM, MAMBA_D_INNER, MAMBA_CONV_DIM, MAMBA_CONV_K);
+                        rb_nem3_mamba2_ssm_gated_norm_roll(d_m_in, d_m_xbc, lw.A_log, lw.D, lw.dt_bias, lw.m_norm,
+                                                           ssmRing[(size_t)mi * RING_SLOTS + cs], ssmOuts,
+                                                           d_m_ytmp, d_m_y,
+                                                           B, MAMBA_IN_DIM, MAMBA_H, MAMBA_P, MAMBA_N, MAMBA_G,
+                                                           DT_MIN, EPS);
+                        run_linear(lw.out_proj, d_m_y, d_delta, B, D, MAMBA_D_INNER);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                    } else if (lw.type == 'E') {
+                        rb_nem3_router_topk(lw.gate_w, lw.gate_bias, d_norm, d_topk_ids, d_topk_wts,
+                                            B, MOE_E, D, MOE_TOPK, MOE_SCALE);
+                        run_linear(lw.fc1, d_norm, d_z, B, MOE_L, D);
+                        rb_nem3_moe_up_relu2_nvfp4(lw.moe_up.w, lw.moe_up.s, lw.moe_up.s2,
+                                                   d_z, d_topk_ids, d_moe_inter, B, MOE_TOPK, MOE_I, MOE_L);
+                        rb_nem3_moe_down_accum_nvfp4(lw.moe_dn.w, lw.moe_dn.s, lw.moe_dn.s2,
+                                                     d_moe_inter, d_topk_ids, d_topk_wts, d_z_out,
+                                                     B, MOE_TOPK, MOE_L, MOE_I);
+                        run_linear(lw.fc2, d_z_out, d_delta, B, D, MOE_L);
+                        run_linear(lw.sh_up, d_norm, d_sh_inter, B, MOE_SH_I, D);
+                        rb_nem3_relu2_bf16(d_sh_inter, B * MOE_SH_I);
+                        run_linear(lw.sh_dn, d_sh_inter, d_sh_out, B, D, MOE_SH_I);
+                        rb_nem3_residual_add_bf16(d_delta, d_sh_out, B * D);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                    } else if (lw.type == '*') {
+                        int ai = attnIdx[l];
+                        run_linear(lw.q_proj, d_norm, d_q, B, D, D);
+                        run_linear(lw.k_proj, d_norm, d_k, B, ATTN_HKV * ATTN_HD, D);
+                        run_linear(lw.v_proj, d_norm, d_v, B, ATTN_HKV * ATTN_HD, D);
+                        rb_nem3_kv_append_bf16_dpos(d_k, d_v, kCaches[ai], vCaches[ai], B, ATTN_HKV, ATTN_HD);
+                        rb_nem3_attn_nope_gqa_bf16_dpos(d_q, kCaches[ai], vCaches[ai], d_ao, B, ATTN_HQ, ATTN_HKV, ATTN_HD);
+                        run_linear(lw.o_proj, d_ao, d_delta, B, D, D);
+                        rb_nem3_residual_add_bf16(d_H, d_delta, B * D);
+                    }
+                }
+                rb_nem3_rmsnorm_bf16(d_H, normFW, d_norm, B, D, EPS);
+                if (lmHead.kind == nem3_cache::KIND_FP8) {
+                    rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+                } else {
+                    rb_nem3_lm_head_bf16_argmax(lmHead.w, d_norm, d_partVal, d_partIdx, d_outIds, B, V, D, NUM_LM_TG);
+                }
+                graphVerify[cs0][B] = rb_nem3_graph_end();
+            }
+            rb_nem3_graph_launch(graphVerify[cs0][B]);
+            rb_nem3_sync();
+            std::vector<int32_t> preds(B, 0);
+            rb_nem3_memcpy_d2h(preds.data(), d_outIds, B * sizeof(int32_t));
+            return preds;
+        }
+
         rb_nem3_embed_bf16(embedW, d_ids, d_H, B, D);
 
         for (uint32_t l = 0; l < NLAYERS; ++l) {
@@ -627,7 +845,7 @@ struct Nemotron3Engine {
         }
         pos += acceptedCount;
         if (hasMtp) {
-            uint8_t* accH = (uint8_t*)d_H + (size_t)(acceptedCount - 1) * D * 2;
+            uint8_t* accH = (uint8_t*)d_norm + (size_t)(acceptedCount - 1) * D * 2;
             rb_nem3_memcpy_d2d(d_lastH, accH, (size_t)D * 2);
             mtpPos += acceptedCount;
             if (mtpPos >= ctxCap - 4) mtpPos = 0;
@@ -687,7 +905,7 @@ struct Nemotron3Engine {
             rb_nem3_memcpy_d2h(&dtok, d_outIds, sizeof(int32_t));
             drafts.push_back(dtok);
             if (dtok == eosId) break;
-            h_in = d_mtp_h;
+            h_in = d_norm;
             tok = dtok;
         }
         return drafts;
@@ -726,7 +944,8 @@ struct Nemotron3Engine {
 
 int main(int argc, char** argv) {
     std::string cachePath, mtpPath, tokPath, prompt, unixSock;
-    int benchN = 0, benchBatch = 0, maxTokens = 128, draftK = 2;
+    int benchN = 0, benchBatch = 0, benchDcMax = 0, maxTokens = 128, draftK = 2;
+    bool noGraph = false;
     uint32_t ctxCap = 8192;
 
     for (int i = 1; i < argc; ++i) {
@@ -739,6 +958,8 @@ int main(int argc, char** argv) {
         else if (a == "--unix-sock" && i + 1 < argc) unixSock = argv[++i];
         else if (a == "--bench" && i + 1 < argc) benchN = atoi(argv[++i]);
         else if (a == "--bench-batch" && i + 1 < argc) benchBatch = atoi(argv[++i]);
+        else if (a == "--bench-dc" && i + 1 < argc) benchDcMax = atoi(argv[++i]);
+        else if (a == "--no-graph") noGraph = true;
         else if (a == "--max-tokens" && i + 1 < argc) maxTokens = atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) ctxCap = (uint32_t)atoi(argv[++i]);
     }
@@ -752,6 +973,7 @@ int main(int argc, char** argv) {
 
     double t0 = now_ms();
     Nemotron3Engine engine;
+    engine.useCudaGraph = !noGraph;
     if (!engine.init(cachePath, ctxCap)) return 1;
     if (!mtpPath.empty() && draftK > 0) {
         if (!engine.init_mtp(mtpPath, draftK)) return 1;
@@ -763,9 +985,7 @@ int main(int argc, char** argv) {
             (double)engine.weightBytes / (1024.0 * 1024.0 * 1024.0),
             devName, bootMs, ctxCap, engine.numMamba, engine.numAttn);
 
-    if (benchBatch >= 2 && benchBatch <= 8) {
-        uint32_t B = (uint32_t)benchBatch;
-        uint32_t batchCtx = 512;
+    auto run_batch_stress = [&](uint32_t B, uint32_t decSteps, uint32_t batchCtx, bool printStreams) {
         std::vector<void*> convPools(engine.numMamba, nullptr);
         std::vector<float*> ssmPools(engine.numMamba, nullptr);
         std::vector<void*> kPools(engine.numAttn, nullptr);
@@ -783,6 +1003,7 @@ int main(int argc, char** argv) {
             kPools[a] = rb_nem3_alloc_device(kvBytes);
             vPools[a] = rb_nem3_alloc_device(kvBytes);
         }
+        double stateGiB = (double)(engine.numMamba * (convBytes + ssmBytes) + engine.numAttn * 2 * kvBytes) / (1024.0 * 1024.0 * 1024.0);
 
         const char* basePrompts[8] = {
             "What is 17 * 23? Show steps briefly.",
@@ -799,7 +1020,7 @@ int main(int argc, char** argv) {
         Qwen4Tokenizer* ptok = !tokPath.empty() ? new Qwen4Tokenizer(tokPath) : nullptr;
         for (uint32_t b = 0; b < B; ++b) {
             if (ptok) {
-                std::string chat = std::string("<s><|im_start|>user\n") + basePrompts[b] + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+                std::string chat = std::string("<s><|im_start|>user\n") + basePrompts[b % 8] + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
                 auto enc = ptok->encode(chat);
                 seqs[b].assign(enc.begin(), enc.end());
             } else {
@@ -807,7 +1028,7 @@ int main(int argc, char** argv) {
             }
             if (seqs[b].size() < minLen) minLen = seqs[b].size();
         }
-        // Align prompt length for lockstep batched prefill
+        engine.clear_batched_graph();
         std::vector<int32_t> curToks(B, 0);
         double tpf0 = now_ms();
         for (size_t t = 0; t < minLen; ++t) {
@@ -817,29 +1038,63 @@ int main(int argc, char** argv) {
         }
         double pfMs = now_ms() - tpf0;
 
-        uint32_t decSteps = (uint32_t)maxTokens;
         std::vector<std::vector<int32_t>> outs(B);
+        std::vector<double> stepLat;
+        stepLat.reserve(decSteps);
         double td0 = now_ms();
         for (uint32_t s = 0; s < decSteps; ++s) {
             for (uint32_t b = 0; b < B; ++b) outs[b].push_back(curToks[b]);
             if (s + 1 < decSteps) {
+                double ts0 = now_ms();
                 curToks = engine.forward_batched_step(curToks, (uint32_t)(minLen + s), batchCtx, convPools, ssmPools, kPools, vPools, true);
+                stepLat.push_back(now_ms() - ts0);
             }
         }
         double decMs = now_ms() - td0;
         double stepsDone = (double)std::max(1u, decSteps - 1);
         double perUserTps = stepsDone / (decMs * 1e-3);
         double aggTps = perUserTps * (double)B;
-        fprintf(stderr, "[bench-batch B=%u] prefill=%u x %zu tok in %.1f ms | decode=%u steps (%u agg tok) in %.1f ms -> %.2f tok/s per user | %.1f AGGREGATE tok/s\n",
-                B, B, minLen, pfMs, decSteps, B * decSteps, decMs, perUserTps, aggTps);
-        if (ptok) {
+        std::sort(stepLat.begin(), stepLat.end());
+        double p50 = stepLat.empty() ? 0.0 : stepLat[stepLat.size() / 2];
+        double p95 = stepLat.empty() ? 0.0 : stepLat[(size_t)(stepLat.size() * 0.95)];
+        double p99 = stepLat.empty() ? 0.0 : stepLat[(size_t)(stepLat.size() * 0.99)];
+        fprintf(stderr, "[bench-batch B=%2u] states=%.2f GiB | TTFT=%.1f ms (%u x %zu tok) | TPOT p50=%.1f p95=%.1f p99=%.1f ms | %.2f tok/s/user | %.1f AGG tok/s\n",
+                B, stateGiB, pfMs, B, minLen, p50, p95, p99, perUserTps, aggTps);
+        if (printStreams && ptok) {
             for (uint32_t b : {0u, B - 1}) {
                 std::string txt;
                 for (int32_t tid : outs[b]) txt += ptok->decodeTokenBytes(tid, true);
                 fprintf(stderr, "  [stream %u] %s\n", b, txt.substr(0, 120).c_str());
             }
-            delete ptok;
         }
+        if (ptok) delete ptok;
+        engine.clear_batched_graph();
+        for (uint32_t m = 0; m < engine.numMamba; ++m) { rb_nem3_free(convPools[m]); rb_nem3_free(ssmPools[m]); }
+        for (uint32_t a = 0; a < engine.numAttn; ++a)  { rb_nem3_free(kPools[a]); rb_nem3_free(vPools[a]); }
+    };
+
+    if (benchDcMax >= 4) {
+        fprintf(stderr, "=== Datacenter Stress Test (maxB=%d, graph=%d) ===\n", benchDcMax, engine.useCudaGraph ? 1 : 0);
+        // 1. Long-context prefill sweep (T = 128, 512, 1024)
+        for (int T : {128, 512, 1024}) {
+            if ((uint32_t)T >= ctxCap) continue;
+            std::vector<int32_t> toks(T);
+            for (int k = 0; k < T; ++k) toks[k] = 100 + (k % 5000);
+            double pfMs = 0;
+            engine.reset();
+            engine.prefill(toks, pfMs);
+            fprintf(stderr, "[dc-prefill T=%4d] %.1f ms -> %.1f tok/s\n", T, pfMs, (double)T / (pfMs * 1e-3));
+        }
+        // 2. Concurrent stream sweep (B = 4, 8, 16, 32, 64 up to benchDcMax)
+        for (uint32_t B : {4u, 8u, 16u, 32u, 64u}) {
+            if ((int)B > benchDcMax) break;
+            run_batch_stress(B, (uint32_t)maxTokens, 512, false);
+        }
+        return 0;
+    }
+
+    if (benchBatch >= 2 && benchBatch <= 64) {
+        run_batch_stress((uint32_t)benchBatch, (uint32_t)maxTokens, 512, true);
         return 0;
     }
 

@@ -10,6 +10,7 @@ extern "C" {
 // Memory & device helpers
 void* rb_nem3_alloc_managed(size_t bytes);
 void* rb_nem3_alloc_device(size_t bytes);
+void  rb_nem3_prefetch_gpu(void* ptr, size_t bytes);
 void  rb_nem3_free(void* ptr);
 void  rb_nem3_memset(void* ptr, int value, size_t bytes);
 void  rb_nem3_memcpy_h2d(void* dst, const void* src, size_t bytes);
@@ -119,6 +120,34 @@ void rb_nem3_kv_append_batched(
 void rb_nem3_attn_nope_gqa_batched(
     const void* q_bf16, const void* k_cache_pool, const void* v_cache_pool,
     void* out_bf16, uint32_t pos, uint32_t B, uint32_t ctx_len,
+    uint32_t Hq, uint32_t Hkv, uint32_t Hd);
+
+// CUDA Graph capture & device-pos helpers
+void  rb_nem3_ensure_scratch(uint32_t maxB, uint32_t L);
+void  rb_nem3_set_pos(uint32_t pos);
+void  rb_nem3_memcpy_d2d_async(void* dst, const void* src, size_t bytes);
+void  rb_nem3_graph_begin(void);
+void* rb_nem3_graph_end(void);
+void  rb_nem3_graph_launch(void* exec);
+void  rb_nem3_graph_destroy(void* exec);
+
+void rb_nem3_kv_append_bf16_dpos(
+    const void* k_in_bf16, const void* v_in_bf16,
+    void* k_cache_bf16, void* v_cache_bf16,
+    uint32_t B, uint32_t Hkv, uint32_t Hd);
+
+void rb_nem3_attn_nope_gqa_bf16_dpos(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    void* out_bf16, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Hd);
+
+void rb_nem3_kv_append_batched_dpos(
+    const void* k_in_bf16, const void* v_in_bf16,
+    void* k_cache_pool, void* v_cache_pool,
+    uint32_t B, uint32_t ctx_len, uint32_t Hkv, uint32_t Hd);
+
+void rb_nem3_attn_nope_gqa_batched_dpos(
+    const void* q_bf16, const void* k_cache_pool, const void* v_cache_pool,
+    void* out_bf16, uint32_t B, uint32_t ctx_len,
     uint32_t Hq, uint32_t Hkv, uint32_t Hd);
 
 #ifdef __cplusplus
