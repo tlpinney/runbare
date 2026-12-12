@@ -83,7 +83,7 @@ bare import --from-ollama qwen3:4b-instruct-2507-q4_K_M
 
 Works out of the box with Open WebUI, Continue, Cline, LangChain, LlamaIndex, and the official Ollama Python/JS SDKs:
 
-- **Native speed + universal GGUF:** Specialized bare-metal engine (`engines/qwen3_hvf`) for **87 ms** boot & **2.5–3.8×** decode, plus a 100% open-source zero-copy `mmap` Metal GGUF engine (`engines/gguf_metal`) for **Llama 3.2/3.1, Qwen 2.5, Qwen 3, and Mistral** (`Q4_K_M`, `Q6_K`, `Q8_0`, `Q4_0`, `F16`).
+- **Native speed + universal GGUF (Apple Silicon & NVIDIA):** Specialized bare-metal engine (`engines/qwen3_hvf`) for **87 ms** boot & **2.5–3.8×** decode, plus 100% open-source zero-dependency GGUF engines (`engines/gguf_metal` on Apple Silicon & `engines/gguf_cuda` on NVIDIA CUDA) for **Llama 3.2/3.1, Qwen 2.5, Qwen 3, and Mistral** (`Q4_K_M`, `Q6_K`, `Q8_0`, `Q4_0`, `F16`).
 - **Zero outbound telemetry:** Zero account sign-ins, zero analytics or phone-home requests (all traces & metrics stay strictly local in `~/.bared/`), and zero silent proxying to hosted cloud tiers.
 - **Hardened local runtime:** Loopback-only by default, unprivileged (`0700` data dir, `0600` control socket), zero-pickle `mmap` weight loading, and 1-process-per-VM isolation.
 - **Full `/api/*` parity:** `GET /` (`"Ollama is running"`), `/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/chat` (streaming NDJSON, tool calling, vision `images[]`, `think`), `/api/generate`, `/api/embed`, and `/api/embeddings`.
@@ -167,6 +167,9 @@ cp target/release/bare target/release/bared ~/.local/bin/
 make -C engines/qwen3_hvf install
 make -C engines/gguf_metal install
 
+# On Linux (NVIDIA CUDA), build & install the open-source GGUF CUDA engine:
+make -C engines/gguf_cuda install
+
 # On Linux, also install the KVM shim:
 cp target/release/bare-shim-kvm ~/.local/bin/ 2>/dev/null || true
 ```
@@ -198,7 +201,7 @@ bare push --merge local/qwen3-4b:darwin-arm64 --to oci://ghcr.io/<user>/<repo>:v
 
 ## Security & Transparency
 
-- **100% open-source default build:** `bare`, `bared`, `bare-spec`, `bare-store`, `bare-registry`, `bare-shim-kvm`, `engines/qwen3_hvf` (`bare-shim-hvf`), `engines/gguf_metal` (`bare-shim-gguf`), `engines/qwen3_embed`, and the engine host runtimes in `engines/` are 100% open-source (`MIT OR Apache-2.0`) and buildable from source.
+- **100% open-source default build:** `bare`, `bared`, `bare-spec`, `bare-store`, `bare-registry`, `bare-shim-kvm`, `engines/qwen3_hvf` (`bare-shim-hvf`), `engines/gguf_metal` & `engines/gguf_cuda` (`bare-shim-gguf`), `engines/qwen3_embed`, and the engine host runtimes in `engines/` are 100% open-source (`MIT OR Apache-2.0`) and buildable from source.
 - **Zero outbound telemetry:** `bare` and `bared` send zero analytics, crash reports, or usage telemetry. All diagnostics (`bare top`, `bare trace`, `/ui`) stay strictly local in `~/.bared/`; outbound network requests occur only when you explicitly pull/push a model image or run `bare update`.
 - **Signed & Apple-notarized macOS binaries:** Official `darwin-arm64` release binaries (`bare`, `bared`) are code-signed with an Apple **Developer ID Application** certificate (`--options runtime --timestamp`), **notarized by Apple**, and backed by SSH-signed `SHA256SUMS.sig` (verifiable against [`signing/allowed_signers`](signing/allowed_signers) and `github.com/tlpinney` SSH signing keys).
 - **Localhost-only & unprivileged:** No `sudo` required. `bared` restricts `~/.bared` (`0700`) and `~/.bared/bared.sock` (`0600`) to your user account and binds only `127.0.0.1:8080` (configurable or disableable via `--openai-listen ""`). Spawned engine processes bind loopback-only ephemeral ports and make **zero outbound network requests**.
