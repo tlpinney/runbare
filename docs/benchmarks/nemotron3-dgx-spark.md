@@ -26,12 +26,12 @@ Same official unmodified `64.62 GiB` NVFP4 checkpoint (`+1.71 GiB` MTP) on a sin
 |---|---:|---:|---:|---:|---:|
 | Plain `B=1` (CUDA Graph) | `64.62 GiB` | `250.1 tok/s` (`112 ms`) | `21.97 ms` | **45.5 tok/s** | **45.5 tok/s** |
 | **Native MTP `B=1` (`draft-k=3`)** | **`66.33 GiB`** | `211.0 tok/s` (`133 ms`) | **`11.14–11.70 ms`** | **85.5–89.8 tok/s** | **85.5–89.8 tok/s** |
-| Long-Context Prefill (`T=512 / 1024`) | `64.62 GiB` | **617.3 / 619.2 tok/s** | - | - | - |
+| Long-Context Prefill (`T=512 / 1024`) | `64.62 GiB` | **1,037.9 / 1,017.0 tok/s** | - | - | - |
 | Datacenter `B=4` streams | `65.27 GiB` | `719 ms` TTFT | `29.8` / **`30.1 ms`** | `33.68 tok/s` | **134.7 agg tok/s** |
 | Datacenter `B=8` streams | `65.92 GiB` | `974 ms` TTFT | `44.3` / **`44.7 ms`** | `22.81 tok/s` | **182.5 agg tok/s** |
-| Datacenter `B=16` streams | `67.22 GiB` | `1,496 ms` TTFT | `67.6` / **`69.0 ms`** | `14.87 tok/s` | **237.9 agg tok/s** |
-| Datacenter `B=32` streams | `69.82 GiB` | `1,932 ms` TTFT | `83.6` / **`84.9 ms`** | `12.03 tok/s` | **384.9 agg tok/s** |
-| **Datacenter `B=64` streams** | **`75.02 GiB`** | `2,890 ms` TTFT | `126.3` / **`128.7 ms`** | `7.93 tok/s` | **507.6 agg tok/s** |
+| Datacenter `B=16` streams | `67.22 GiB` | `1,351 ms` TTFT | `67.7` / **`69.2 ms`** | `14.98 tok/s` | **239.6 agg tok/s** |
+| Datacenter `B=32` streams | `69.82 GiB` | `1,502 ms` TTFT | `76.6` / **`81.1 ms`** | `13.28 tok/s` | **425.0 agg tok/s** |
+| **Datacenter `B=64` streams** | **`75.02 GiB`** | `1,877 ms` TTFT | `91.7` / **`97.1 ms`** | **`10.97 tok/s`** | **701.9 agg tok/s** |
 
 Every concurrency tier from `B=4` through `B=64` holds **<= 1.9% p99 tail jitter** with CUDA Graph capture.
 
