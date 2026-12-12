@@ -5,8 +5,7 @@
 # Downloads the draft's archives and SHA256SUMS and checks every archive against it.
 # For macOS (darwin-arm64), builds the open-source `bare-shim-hvf` from `engines/qwen3_hvf`
 # if not already in the archive, signs all open-source binaries (`bare`, `bared`,
-# `bare-archive`, `bare-shim-hvf` with `com.apple.security.hypervisor`) with the
-# maintainer's Developer ID, notarizes them with Apple via notarytool, repackages
+# `bare-shim-hvf`, `bare-shim-gguf`) with the maintainer's Developer ID, notarizes them with Apple via notarytool, repackages
 # the tarball, updates SHA256SUMS + runbare-darwin-arm64.tar.gz.sha256, signs SHA256SUMS
 # with the maintainer's SSH key (namespace runbare-release), verifies against both
 # signing/allowed_signers and GitHub's ssh_signing_keys, uploads, and publishes the release.
@@ -60,7 +59,7 @@ if [ -e "$archive" ]; then
     chmod +x "$work/$name/bare-shim-gguf"
   fi
 
-  for bin_name in bare bared bare-archive bare-shim-hvf bare-shim-gguf; do
+  for bin_name in bare bared bare-shim-hvf bare-shim-gguf; do
     bin="$work/$name/$bin_name"
     [ -f "$bin" ] || continue
     echo "Signing $bin_name as $identity"

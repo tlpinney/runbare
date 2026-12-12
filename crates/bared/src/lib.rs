@@ -4,6 +4,7 @@ mod dashboard;
 mod engine_ipc;
 mod metrics;
 mod ollama;
+mod otlp;
 mod proxy;
 mod scheduler;
 mod services;
@@ -259,8 +260,8 @@ pub async fn run_with_router(
                         st_clone.record_gpu_processes(g);
                     }
                     if run_rollover {
-                        if let Err(e) = st_clone.archive_older_than(7) {
-                            warn!(error = %e, "daily telemetry rollover failed");
+                        if let Err(e) = st_clone.prune_older_than(7) {
+                            warn!(error = %e, "daily telemetry prune failed");
                         }
                     }
                 })
@@ -286,7 +287,6 @@ pub async fn run_with_router(
         .route("/v1/stats", get(stats))
         .route("/v1/traces", get(list_traces))
         .route("/v1/telemetry/summary", get(telemetry_summary))
-        .route("/v1/telemetry/archive", post(telemetry_archive))
         .route("/v1/gpu", get(dashboard::get_gpu))
         .route("/v1/scheduler/status", get(scheduler::get_status))
         .route("/v1/scheduler/heartbeat", post(scheduler::post_heartbeat))
@@ -430,34 +430,6 @@ async fn telemetry_summary(State(s): State<AppState>) -> impl IntoResponse {
         .await
         .unwrap();
     (StatusCode::OK, Json(sum))
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ArchiveBody {
-    #[serde(default = "default_hot_days")]
-    hot_days: u64,
-}
-fn default_hot_days() -> u64 {
-    7
-}
-
-async fn telemetry_archive(
-    State(s): State<AppState>,
-    Json(body): Json<ArchiveBody>,
-) -> impl IntoResponse {
-    let store = s.telemetry.clone();
-    let hot_days = body.hot_days;
-    match tokio::task::spawn_blocking(move || store.archive_older_than(hot_days)).await {
-        Ok(Ok(rep)) => (StatusCode::OK, Json(serde_json::to_value(rep).unwrap())),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("{e:#}") })),
-        ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("{e}") })),
-        ),
-    }
 }
 
 async fn list_images(State(s): State<AppState>) -> Response {

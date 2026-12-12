@@ -35,7 +35,7 @@ mkdir -p \
   "$OUT_DIR"
 
 # Install binaries
-for bin in bare bared bare-shim-kvm bare-archive; do
+for bin in bare bared bare-shim-kvm; do
   if [ -f "${BIN_DIR}/${bin}" ]; then
     install -m 0755 "${BIN_DIR}/${bin}" "${STAGE}/usr/bin/${bin}"
     strip "${STAGE}/usr/bin/${bin}" 2>/dev/null || true

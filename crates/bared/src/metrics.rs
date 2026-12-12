@@ -100,6 +100,7 @@ impl MetricsRegistry {
         if let Some(store) = tel {
             store.record_trace_and_spans("proxy", &trace);
         }
+        crate::otlp::export_trace(&trace);
         id
     }
 

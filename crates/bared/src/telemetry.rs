@@ -4,7 +4,6 @@ use chrono::Utc;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use crate::dashboard::GpuStats;
@@ -14,27 +13,15 @@ use crate::scheduler::SchedulerStatus;
 pub struct TelemetrySummary {
     pub db_path: String,
     pub db_size_bytes: u64,
-    pub archive_dir: String,
-    pub archive_files: usize,
-    pub archive_bytes: u64,
     pub metrics_rows: u64,
     pub trace_rows: u64,
     pub span_rows: u64,
     pub gpu_process_rows: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArchiveReport {
-    pub hot_days: u64,
-    pub format: String,
-    pub files_written: Vec<String>,
-    pub rows_archived: u64,
-}
-
 #[derive(Clone)]
 pub struct TelemetryStore {
     db_path: PathBuf,
-    archive_dir: PathBuf,
     conn: Arc<Mutex<Connection>>,
 }
 
@@ -43,7 +30,6 @@ impl TelemetryStore {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("creating telemetry data dir {}", data_dir.display()))?;
         let db_path = data_dir.join("telemetry.db");
-        let archive_dir = data_dir.join("archive");
         let conn = Connection::open(&db_path)
             .with_context(|| format!("opening {}", db_path.display()))?;
 
@@ -118,7 +104,6 @@ impl TelemetryStore {
 
         Ok(Self {
             db_path,
-            archive_dir,
             conn: Arc::new(Mutex::new(conn)),
         })
     }
@@ -272,14 +257,10 @@ impl TelemetryStore {
         let db_size_bytes = std::fs::metadata(&self.db_path)
             .map(|m| m.len())
             .unwrap_or(0);
-        let (archive_files, archive_bytes) = dir_stats(&self.archive_dir);
 
         TelemetrySummary {
             db_path: self.db_path.display().to_string(),
             db_size_bytes,
-            archive_dir: self.archive_dir.display().to_string(),
-            archive_files,
-            archive_bytes,
             metrics_rows,
             trace_rows,
             span_rows,
@@ -287,220 +268,22 @@ impl TelemetryStore {
         }
     }
 
-    /// Roll rows older than `hot_days` out of hot SQLite into date-partitioned
-    /// cold archive files under `<data_dir>/archive/<table>/<YYYY-MM-DD>.(parquet|jsonl)`.
-    /// Prefers the standalone `bare-archive` native Parquet binary when present,
-    /// then `duckdb`, then `.jsonl`. Hot rows are only deleted after the archive
-    /// file is verified on disk (> 0 bytes).
-    pub fn archive_older_than(&self, hot_days: u64) -> Result<ArchiveReport> {
-        if let Some(bin) = find_bare_archive_bin() {
-            // Flush WAL before external archiver reads telemetry.db
-            {
-                let g = self.conn.lock().unwrap();
-                let _ = g.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-            }
-            let data_dir = self
-                .db_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."));
-            let out = Command::new(&bin)
-                .args([
-                    "--data-dir",
-                    &data_dir.display().to_string(),
-                    "--hot-days",
-                    &hot_days.to_string(),
-                    "--json",
-                ])
-                .output()
-                .with_context(|| format!("running {}", bin.display()))?;
-            if out.status.success() {
-                let rep: ArchiveReport = serde_json::from_slice(&out.stdout)
-                    .context("parsing bare-archive JSON output")?;
-                return Ok(rep);
-            }
-        }
-
+    /// Prunes rows older than `hot_days` so the local real-time SQLite ring buffer stays bounded.
+    /// Long-term storage and analytics should scrape `/metrics` (Prometheus) or export Perfetto traces.
+    pub fn prune_older_than(&self, hot_days: u64) -> Result<u64> {
         let cutoff_ms = Utc::now().timestamp_millis() - (hot_days as i64 * 86_400_000);
-        let has_duckdb = Command::new("duckdb")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-
         let tables = ["metrics_samples", "request_traces", "spans", "gpu_processes"];
-        let mut files_written = Vec::new();
-        let mut rows_archived = 0u64;
-
-        for table in tables {
-            let dates: Vec<String> = {
-                let g = self.conn.lock().unwrap();
-                let mut stmt = g.prepare(&format!(
-                    "SELECT DISTINCT strftime('%Y-%m-%d', ts_ms / 1000, 'unixepoch') AS d
-                     FROM {table} WHERE ts_ms <= ?1 ORDER BY d"
-                ))?;
-                let rows = stmt
-                    .query_map(params![cutoff_ms], |r| r.get::<_, String>(0))?
-                    .filter_map(|r| r.ok())
-                    .collect();
-                rows
-            };
-
-            if dates.is_empty() {
-                continue;
-            }
-            let table_dir = self.archive_dir.join(table);
-            std::fs::create_dir_all(&table_dir)?;
-
-            for date in dates {
-                let ts_suffix = Utc::now().timestamp();
-                let count_for_date: u64 = {
-                    let g = self.conn.lock().unwrap();
-                    g.query_row(
-                        &format!(
-                            "SELECT COUNT(*) FROM {table}
-                             WHERE ts_ms <= ?1
-                               AND strftime('%Y-%m-%d', ts_ms / 1000, 'unixepoch') = ?2"
-                        ),
-                        params![cutoff_ms, &date],
-                        |r| r.get::<_, i64>(0),
-                    )? as u64
-                };
-                if count_for_date == 0 {
-                    continue;
-                }
-
-                let ext = if has_duckdb { "parquet" } else { "jsonl" };
-                let mut out_path = table_dir.join(format!("{date}.{ext}"));
-                if out_path.exists() {
-                    out_path = table_dir.join(format!("{date}-{ts_suffix}.{ext}"));
-                }
-
-                if has_duckdb {
-                    // Flush WAL before DuckDB reads the SQLite file
-                    {
-                        let g = self.conn.lock().unwrap();
-                        let _ = g.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                    }
-                    let sql = format!(
-                        "COPY (SELECT * FROM sqlite_scan('{}', '{}') WHERE ts_ms <= {} AND strftime(to_timestamp(ts_ms / 1000.0), '%Y-%m-%d') = '{}') TO '{}' (FORMAT PARQUET, COMPRESSION ZSTD);",
-                        self.db_path.display(),
-                        table,
-                        cutoff_ms,
-                        date,
-                        out_path.display()
-                    );
-                    let status = Command::new("duckdb").args(["-c", &sql]).status()?;
-                    if !status.success() {
-                        anyhow::bail!("duckdb parquet export failed for {table}/{date}");
-                    }
-                } else {
-                    let json_lines = self.export_table_date_jsonl(table, cutoff_ms, &date)?;
-                    std::fs::write(&out_path, json_lines)?;
-                }
-
-                // Verify archive file exists and is non-empty before deleting hot rows
-                let meta = std::fs::metadata(&out_path)?;
-                if meta.len() == 0 {
-                    anyhow::bail!("archive file {} is empty; aborting delete", out_path.display());
-                }
-
-                {
-                    let g = self.conn.lock().unwrap();
-                    g.execute(
-                        &format!(
-                            "DELETE FROM {table}
-                             WHERE ts_ms <= ?1
-                               AND strftime('%Y-%m-%d', ts_ms / 1000, 'unixepoch') = ?2"
-                        ),
-                        params![cutoff_ms, &date],
-                    )?;
-                }
-
-                files_written.push(out_path.display().to_string());
-                rows_archived += count_for_date;
-            }
-        }
-
-        Ok(ArchiveReport {
-            hot_days,
-            format: if has_duckdb {
-                "parquet (zstd)".to_string()
-            } else {
-                "jsonl".to_string()
-            },
-            files_written,
-            rows_archived,
-        })
-    }
-
-    fn export_table_date_jsonl(&self, table: &str, cutoff_ms: i64, date: &str) -> Result<String> {
         let g = self.conn.lock().unwrap();
-        let mut stmt = g.prepare(&format!(
-            "SELECT * FROM {table}
-             WHERE ts_ms <= ?1
-               AND strftime('%Y-%m-%d', ts_ms / 1000, 'unixepoch') = ?2"
-        ))?;
-        let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-        let mut out = String::new();
-        let mut rows = stmt.query(params![cutoff_ms, date])?;
-        while let Some(row) = rows.next()? {
-            let mut obj = serde_json::Map::new();
-            for (idx, name) in col_names.iter().enumerate() {
-                let val = match row.get_ref(idx)? {
-                    rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-                    rusqlite::types::ValueRef::Integer(i) => serde_json::json!(i),
-                    rusqlite::types::ValueRef::Real(f) => serde_json::json!(f),
-                    rusqlite::types::ValueRef::Text(b) => {
-                        serde_json::json!(String::from_utf8_lossy(b))
-                    }
-                    rusqlite::types::ValueRef::Blob(b) => serde_json::json!(b.len()),
-                };
-                obj.insert(name.clone(), val);
-            }
-            out.push_str(&serde_json::to_string(&serde_json::Value::Object(obj))?);
-            out.push('\n');
+        let mut deleted = 0u64;
+        for table in tables {
+            let n = g.execute(
+                &format!("DELETE FROM {table} WHERE ts_ms <= ?1"),
+                params![cutoff_ms],
+            )?;
+            deleted += n as u64;
         }
-        Ok(out)
+        Ok(deleted)
     }
-}
-
-fn find_bare_archive_bin() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("bare-archive");
-        if sibling.exists() {
-            return Some(sibling);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("bare-archive");
-            if cand.exists() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn dir_stats(dir: &Path) -> (usize, u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            let (f, b) = dir_stats(&p);
-            files += f;
-            bytes += b;
-        } else if let Ok(m) = entry.metadata() {
-            files += 1;
-            bytes += m.len();
-        }
-    }
-    (files, bytes)
 }
 
 #[cfg(test)]
@@ -509,14 +292,14 @@ mod tests {
     use crate::dashboard::GpuProcess;
 
     #[test]
-    fn records_and_archives_telemetry_losslessly() {
+    fn records_and_prunes_local_ring_buffer() {
         let tmp_dir = std::env::temp_dir().join(format!("runbare-tel-{}", uuid::Uuid::new_v4()));
         let store = TelemetryStore::open(&tmp_dir).unwrap();
 
         let trace = RequestTrace {
             id: 1,
             timestamp: Utc::now() - chrono::Duration::days(2),
-            model: "qwen4-35b-a3b:latest".into(),
+            model: "qwen3-4b:latest".into(),
             vm_id: "vm-1".into(),
             status: 200,
             cold_boot_ms: 42.0,
@@ -534,18 +317,18 @@ mod tests {
             content_tokens: None,
             majflt: None,
         };
-        store.record_trace_and_spans("ivan", &trace);
+        store.record_trace_and_spans("local", &trace);
         store.record_gpu_processes(&GpuStats {
-            name: "NVIDIA GB10".into(),
+            name: "Apple M3".into(),
             utilization_pct: Some(80),
             temperature_c: Some(65),
             memory_used_mib: None,
             memory_total_mib: None,
             processes: vec![GpuProcess {
                 pid: 2715,
-                user: Some("eliot".into()),
-                name: "/home/eliot/ComfyUI/venv/bin/python".into(),
-                memory_mib: Some(20139),
+                user: Some("user".into()),
+                name: "/usr/bin/python3".into(),
+                memory_mib: Some(2048),
                 gpu_util_pct: Some(42),
                 managed: false,
             }],
@@ -556,17 +339,14 @@ mod tests {
         assert_eq!(sum.span_rows, 4); // cold_boot + tokenize + prefill + decode
         assert_eq!(sum.gpu_process_rows, 1);
 
-        // Archive rows older than 1 day -> trace & spans roll to cold archive, hot gpu_processes stays
-        let rep = store.archive_older_than(1).unwrap();
-        assert_eq!(rep.rows_archived, 5); // 1 trace + 4 spans
-        assert_eq!(rep.files_written.len(), 2);
+        // Prune rows older than 1 day -> old trace & spans deleted, recent gpu_processes kept
+        let deleted = store.prune_older_than(1).unwrap();
+        assert_eq!(deleted, 5); // 1 trace + 4 spans
 
         let after = store.summary();
         assert_eq!(after.trace_rows, 0);
         assert_eq!(after.span_rows, 0);
         assert_eq!(after.gpu_process_rows, 1);
-        assert_eq!(after.archive_files, 2);
-        assert!(after.archive_bytes > 0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
