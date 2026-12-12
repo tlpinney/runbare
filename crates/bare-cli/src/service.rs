@@ -17,6 +17,9 @@ pub enum ServiceAction {
         /// OpenAI proxy listen address (empty to disable)
         #[arg(long, default_value = "127.0.0.1:8080")]
         openai_listen: String,
+        /// Optional extra address for drop-in Ollama compatibility (e.g. `127.0.0.1:11434`)
+        #[arg(long, default_value = "")]
+        ollama_listen: String,
         /// Scheduling mode: `desktop` (1 loaded model default, auto-evicts idle VM on switch) or `server` (multi-model)
         #[arg(long, default_value = "desktop")]
         mode: String,
@@ -51,11 +54,22 @@ pub async fn handle(action: ServiceAction, sock: &Path) -> Result<()> {
     match action {
         ServiceAction::Install {
             openai_listen,
+            ollama_listen,
             mode,
             max_loaded_models,
             debug,
             bared_bin,
-        } => install(&openai_listen, &mode, max_loaded_models, debug, bared_bin).await,
+        } => {
+            install(
+                &openai_listen,
+                &ollama_listen,
+                &mode,
+                max_loaded_models,
+                debug,
+                bared_bin,
+            )
+            .await
+        }
         ServiceAction::Start => start(),
         ServiceAction::Stop => stop(),
         ServiceAction::Restart => restart(),
@@ -144,6 +158,7 @@ fn current_uid() -> Result<String> {
 #[cfg(target_os = "macos")]
 async fn install(
     openai_listen: &str,
+    ollama_listen: &str,
     mode: &str,
     max_loaded_models: Option<usize>,
     debug: bool,
@@ -167,6 +182,14 @@ async fn install(
         home.display()
     );
 
+    let ollama_xml = if !ollama_listen.trim().is_empty() {
+        format!(
+            "\n        <string>--ollama-listen</string>\n        <string>{}</string>",
+            ollama_listen.trim()
+        )
+    } else {
+        String::new()
+    };
     let max_models_xml = match max_loaded_models {
         Some(n) => format!(
             "\n        <string>--max-loaded-models</string>\n        <string>{n}</string>"
@@ -192,7 +215,7 @@ async fn install(
         <string>--data-dir</string>
         <string>{data_dir}</string>
         <string>--openai-listen</string>
-        <string>{openai_listen}</string>
+        <string>{openai_listen}</string>{ollama_xml}
         <string>--mode</string>
         <string>{mode}</string>{max_models_xml}{debug_xml}
     </array>
@@ -241,6 +264,9 @@ async fn install(
     println!("  plist:  {}", plist.display());
     println!("  binary: {}", bared.display());
     println!("  mode:   {mode}");
+    if !ollama_listen.trim().is_empty() {
+        println!("  ollama: http://{}", ollama_listen.trim());
+    }
     println!("  logs:   {}", log_path.display());
     Ok(())
 }
@@ -338,6 +364,7 @@ fn unit_path() -> Result<PathBuf> {
 #[cfg(target_os = "linux")]
 async fn install(
     openai_listen: &str,
+    ollama_listen: &str,
     mode: &str,
     max_loaded_models: Option<usize>,
     debug: bool,
@@ -354,6 +381,11 @@ async fn install(
         fs::create_dir_all(parent)?;
     }
 
+    let ollama_arg = if !ollama_listen.trim().is_empty() {
+        format!(" --ollama-listen {}", ollama_listen.trim())
+    } else {
+        String::new()
+    };
     let max_models_arg = match max_loaded_models {
         Some(n) => format!(" --max-loaded-models {n}"),
         None => String::new(),
@@ -368,7 +400,7 @@ After=network-online.target
 [Service]
 Type=simple
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart={bared} --data-dir {data_dir} --openai-listen {openai_listen} --mode {mode}{max_models_arg}{debug_arg}
+ExecStart={bared} --data-dir {data_dir} --openai-listen {openai_listen}{ollama_arg} --mode {mode}{max_models_arg}{debug_arg}
 Restart=on-failure
 RestartSec=2
 
@@ -387,6 +419,9 @@ WantedBy=default.target
     println!("  unit:   {}", unit.display());
     println!("  binary: {}", bared.display());
     println!("  mode:   {mode}");
+    if !ollama_listen.trim().is_empty() {
+        println!("  ollama: http://{}", ollama_listen.trim());
+    }
     println!("  tip:    run `loginctl enable-linger $USER` on headless servers");
     Ok(())
 }

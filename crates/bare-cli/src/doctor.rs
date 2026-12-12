@@ -548,6 +548,7 @@ async fn apply_fixes(sock: &Path) -> Vec<String> {
             if service::handle(
                 service::ServiceAction::Install {
                     openai_listen,
+                    ollama_listen: String::new(),
                     mode,
                     max_loaded_models,
                     debug: false,

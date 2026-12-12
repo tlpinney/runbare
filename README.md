@@ -1,6 +1,6 @@
-# runbare — Bare-Metal LLM Micro-VM Runtime (`bare` & `bared`)
+# runbare - Bare-Metal Tiny Engines
 
-A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)** — zero Docker, zero Python, **87 ms** cold boot, and **2.5–3.8×** faster decode than `llama.cpp` & Apple MLX on Apple Silicon.
+A lightweight, `containerd`-inspired daemon (`bared`) and CLI (`bare`) for pulling, caching, and running **OS-less bare-metal LLM micro-VMs** across **macOS (`Hypervisor.framework` + Metal)** and **Linux (`/dev/kvm`)** — zero Docker, zero Python, **87 ms** cold boot, **2.5–3.8×** faster decode than `llama.cpp` & Apple MLX on Apple Silicon, and **drop-in Ollama, OpenAI, and Anthropic API compatibility**.
 
 ![Cold Boot-to-Decode Race: runbare vs llama.cpp vs Apple MLX](docs/boot-to-decode.gif)
 
@@ -57,10 +57,31 @@ bare chat qwen3-4b "Explain how an OS-less micro-VM boots"
 ```
 
 `bared` exposes:
-- **OpenAI API:** `http://127.0.0.1:8080/v1/chat/completions` & `/v1/models` (works with `pi`, Cursor, Open WebUI, etc.)
+- **Drop-in Ollama API:** `http://127.0.0.1:8080/api/*` (or bind `:11434` via `--ollama-listen 127.0.0.1:11434` / `BARE_OLLAMA_LISTEN`) — supports `/api/chat`, `/api/generate`, `/api/tags`, `/api/ps`, `/api/show`, `/api/version`, `/api/embed`, `/api/embeddings`, streaming NDJSON, tools, vision `images[]`, and `think`.
+- **OpenAI API:** `http://127.0.0.1:8080/v1/chat/completions`, `/v1/embeddings`, & `/v1/models` (works with `pi`, Cursor, Open WebUI, Continue, Cline, etc.)
 - **Anthropic Messages API:** `http://127.0.0.1:8080/v1/messages` (works with Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=runbare claude`)
 - **Prometheus metrics:** `http://127.0.0.1:8080/metrics`
 - **Speech-to-text hook:** `http://127.0.0.1:8080/v1/audio/transcriptions` (OpenAI multipart). `bared` reads only the `model` field and forwards the request unchanged to that model's engine, which serves the transcription API on its endpoint. Audio engines are packaged outside this repo.
+
+## Drop-In Ollama Replacement
+
+Already have tools, agents, IDE plugins, or scripts talking to Ollama? Keep your existing client code and swap the backend in seconds — **no wrapper tax, no forced cloud accounts, no `-cloud` model upsells, and strict localhost-only isolation**:
+
+```bash
+# Option A: Point any Ollama client/SDK at bared's default port
+export OLLAMA_HOST=http://127.0.0.1:8080
+
+# Option B: Bind Ollama's default port (11434) directly for zero-config drop-in
+bare service install --ollama-listen 127.0.0.1:11434
+# (or pass `--ollama-listen 127.0.0.1:11434` / `BARE_OLLAMA_LISTEN=127.0.0.1:11434` to `bared`)
+```
+
+Works out of the box with Open WebUI, Continue, Cline, LangChain, LlamaIndex, and the official Ollama Python/JS SDKs:
+
+- **Native speed, not a wrapper:** Direct bare-metal micro-VM execution with **87 ms** cold boot and automatic scale-to-zero when idle.
+- **Strictly local-first:** Zero account sign-ins, zero telemetry phone-home, zero silent proxying to hosted cloud tiers.
+- **Hardened local runtime:** Loopback-only by default, unprivileged (`0700` data dir, `0600` control socket), zero-pickle `mmap` weight loading, and 1-process-per-VM isolation.
+- **Full `/api/*` parity:** `GET /` (`"Ollama is running"`), `/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/chat` (streaming NDJSON, tool calling, vision `images[]`, `think`), `/api/generate`, `/api/embed`, and `/api/embeddings`.
 
 ### Observability, Diagnostics & Management
 
