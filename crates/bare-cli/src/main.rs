@@ -1,6 +1,7 @@
 mod bench;
 mod chat;
 mod doctor;
+mod ollama_import;
 mod profile;
 mod service;
 mod top;
@@ -69,13 +70,19 @@ enum Commands {
         sources: Vec<String>,
     },
 
-    /// Import local kernel + weights as a runnable image
+    /// Import local weights (or an already-pulled Ollama model) as a runnable image
     Import {
-        /// Local image tag, e.g. local/qwen3-4b:q4m3-eagle
-        reference: String,
+        /// Local image tag, e.g. local/qwen3-4b:q4m3 (optional with --from-ollama)
+        reference: Option<String>,
         /// Path to model weights (.gguf, .bin, or pre-packed cache)
+        #[arg(long, conflicts_with = "from_ollama")]
+        weights: Option<PathBuf>,
+        /// Import directly from a locally pulled Ollama model (e.g. `qwen3:4b-instruct-2507-q4_K_M`)
+        #[arg(long, conflicts_with = "weights")]
+        from_ollama: Option<String>,
+        /// Skip ahead-of-time GGUF -> mmap-aligned Q4M3/Q8M3 weight repacking
         #[arg(long)]
-        weights: PathBuf,
+        no_repack: bool,
         /// Path to bare-metal kernel binary (e.g. build/qwen3.bin)
         #[arg(long)]
         kernel: Option<PathBuf>,
@@ -88,12 +95,12 @@ enum Commands {
         /// Path to optional standalone tokenizer binary
         #[arg(long)]
         tokenizer: Option<PathBuf>,
-        /// Model architecture (qwen3, llama2, ...)
-        #[arg(long, default_value = "qwen3")]
-        arch: String,
-        /// Quantization/layout (q4m3, q8m3, q8_0, fp32)
-        #[arg(long, default_value = "q8m3")]
-        quant: String,
+        /// Model architecture (auto-detected from GGUF when omitted; defaults to `qwen3`)
+        #[arg(long)]
+        arch: Option<String>,
+        /// Quantization/layout (gguf, q4m3, q8m3, q8_0, fp32; defaults to `gguf` with --from-ollama, `q8m3` otherwise)
+        #[arg(long)]
+        quant: Option<String>,
         /// Context window length
         #[arg(long, default_value_t = 16384)]
         ctx: u32,
@@ -728,6 +735,8 @@ async fn main() -> Result<()> {
         Commands::Import {
             reference,
             weights,
+            from_ollama,
+            no_repack,
             kernel,
             speculator,
             ple,
@@ -739,30 +748,115 @@ async fn main() -> Result<()> {
             eagle,
             platform,
         } => {
+            let (resolved_ref, source_weights, is_ollama) = match (from_ollama, weights) {
+                (Some(ollama_model), None) => {
+                    let blob = ollama_import::resolve_ollama_gguf(&ollama_model)?;
+                    println!(
+                        "resolved Ollama model '{ollama_model}' -> {} ({})",
+                        blob.gguf_path.display(),
+                        human_bytes(blob.size)
+                    );
+                    let r = reference.unwrap_or(blob.default_ref);
+                    (r, blob.gguf_path, true)
+                }
+                (None, Some(w)) => {
+                    let r = reference.context(
+                        "missing image reference (e.g. `bare import local/qwen3-4b:q4m3 --weights ...`)",
+                    )?;
+                    (r, w, false)
+                }
+                (None, None) => {
+                    bail!("provide either `--weights <path>` or `--from-ollama <model>`");
+                }
+                (Some(_), Some(_)) => unreachable!("clap conflicts_with"),
+            };
+
+            let detected_arch = ollama_import::detect_gguf_arch(&source_weights);
+            let final_arch = arch
+                .or_else(|| detected_arch.clone())
+                .unwrap_or_else(|| "qwen3".to_string());
+            let final_quant = quant.unwrap_or_else(|| {
+                if is_ollama {
+                    "gguf".to_string()
+                } else {
+                    "q8m3".to_string()
+                }
+            });
+
+            // If importing a GGUF for qwen3 into Q4M3/Q8M3 and bare-shim-hvf is present,
+            // rearrange weights ahead of time into mmap-aligned layout.
+            let mut temp_packed: Option<PathBuf> = None;
+            let import_weights = if !no_repack
+                && detected_arch.is_some()
+                && final_arch.eq_ignore_ascii_case("qwen3")
+                && (final_quant.eq_ignore_ascii_case("q4m3")
+                    || final_quant.eq_ignore_ascii_case("q8m3"))
+            {
+                if let Some(shim) = ollama_import::locate_hvf_shim() {
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "runbare-repack-{}-{}.{}",
+                        std::process::id(),
+                        chrono::Utc::now().timestamp_millis(),
+                        final_quant.to_ascii_lowercase()
+                    ));
+                    println!(
+                        "rearranging GGUF weights into mmap-aligned {} layout via {}...",
+                        final_quant.to_ascii_uppercase(),
+                        shim.display()
+                    );
+                    ollama_import::repack_gguf_to_mmap(
+                        &shim,
+                        &source_weights,
+                        &final_quant,
+                        &tmp_path,
+                    )?;
+                    temp_packed = Some(tmp_path.clone());
+                    tmp_path
+                } else {
+                    eprintln!(
+                        "note: `bare-shim-hvf` not found; importing raw GGUF without ahead-of-time mmap repacking"
+                    );
+                    source_weights
+                }
+            } else {
+                if is_ollama
+                    && !matches!(final_arch.as_str(), "llama" | "qwen2" | "qwen3")
+                {
+                    eprintln!(
+                        "note: detected GGUF architecture '{final_arch}' (native open-source GGUF Metal engine currently supports `llama`, `qwen2`, `qwen3`)"
+                    );
+                }
+                source_weights
+            };
+
             let plat = match platform {
                 Some(p) => Platform::parse(&p)?,
                 None => Platform::current(),
             };
             let config = VmConfig {
                 platform: plat,
-                model_arch: arch,
-                quant,
+                model_arch: final_arch,
+                quant: final_quant,
                 ctx_len: ctx,
-                kv_q8,
+                kv_q8: kv_q8 || is_ollama,
                 use_eagle: eagle || speculator.is_some(),
                 ..VmConfig::default()
             };
             let req = ImportRequest {
-                reference,
+                reference: resolved_ref,
                 kernel_path: kernel.map(canonicalize_or_keep),
-                weights_path: canonicalize_or_keep(weights),
+                weights_path: canonicalize_or_keep(import_weights),
                 speculator_path: speculator.map(canonicalize_or_keep),
                 ple_path: ple.map(canonicalize_or_keep),
                 tokenizer_path: tokenizer.map(canonicalize_or_keep),
                 config,
             };
-            let rec: ImageRecord =
-                uds_json(&sock, Method::POST, "/v1/images/import", Some(&req)).await?;
+            let res: Result<ImageRecord> =
+                uds_json(&sock, Method::POST, "/v1/images/import", Some(&req)).await;
+            if let Some(tmp) = temp_packed {
+                let _ = std::fs::remove_file(tmp);
+            }
+            let rec = res?;
             println!(
                 "imported {} ({}, {}, {})",
                 rec.reference,

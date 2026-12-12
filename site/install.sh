@@ -53,10 +53,10 @@ fi
 tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR" "$LIBEXEC_DIR"
 # Keep PATH clean: only `bare` lives in INSTALL_DIR; `bared` and open-source shims live in LIBEXEC_DIR
-rm -f "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared" "${INSTALL_DIR}/bare-shim-kvm" "${INSTALL_DIR}/bare-shim-hvf"
+rm -f "${INSTALL_DIR}/bare" "${INSTALL_DIR}/bared" "${INSTALL_DIR}/bare-shim-kvm" "${INSTALL_DIR}/bare-shim-hvf" "${INSTALL_DIR}/bare-shim-gguf"
 cp "${TMP_DIR}/runbare-${TARGET}/bare" "${INSTALL_DIR}/bare"
 chmod +x "${INSTALL_DIR}/bare"
-for helper in bared bare-shim-kvm bare-shim-hvf; do
+for helper in bared bare-shim-kvm bare-shim-hvf bare-shim-gguf; do
   if [ -f "${TMP_DIR}/runbare-${TARGET}/${helper}" ]; then
     rm -f "${LIBEXEC_DIR}/${helper}"
     cp "${TMP_DIR}/runbare-${TARGET}/${helper}" "${LIBEXEC_DIR}/${helper}"

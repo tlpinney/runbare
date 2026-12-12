@@ -10,6 +10,10 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+[lib]
+name = "bared"
+path = "src/lib.rs"
+
 [[bin]]
 name = "bared"
 path = "src/main.rs"

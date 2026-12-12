@@ -44,7 +44,7 @@ if [ -e "$archive" ]; then
   mkdir -p "$work"
   tar xzf "$archive" -C "$work"
 
-  # Build & bundle open-source bare-shim-hvf from engines/qwen3_hvf if not already in the archive
+  # Build & bundle open-source Apple Silicon engines if not already in the archive
   if [ ! -f "$work/$name/bare-shim-hvf" ] && [ -d "$root/engines/qwen3_hvf" ]; then
     echo "Building open-source bare-shim-hvf from engines/qwen3_hvf"
     make -C "$root/engines/qwen3_hvf" build/bare-shim-hvf
@@ -52,8 +52,15 @@ if [ -e "$archive" ]; then
     strip -x "$work/$name/bare-shim-hvf"
     chmod +x "$work/$name/bare-shim-hvf"
   fi
+  if [ ! -f "$work/$name/bare-shim-gguf" ] && [ -d "$root/engines/gguf_metal" ]; then
+    echo "Building open-source bare-shim-gguf from engines/gguf_metal"
+    make -C "$root/engines/gguf_metal" build/bare-shim-gguf
+    cp "$root/engines/gguf_metal/build/bare-shim-gguf" "$work/$name/bare-shim-gguf"
+    strip -x "$work/$name/bare-shim-gguf"
+    chmod +x "$work/$name/bare-shim-gguf"
+  fi
 
-  for bin_name in bare bared bare-archive bare-shim-hvf; do
+  for bin_name in bare bared bare-archive bare-shim-hvf bare-shim-gguf; do
     bin="$work/$name/$bin_name"
     [ -f "$bin" ] || continue
     echo "Signing $bin_name as $identity"

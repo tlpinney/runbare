@@ -94,7 +94,12 @@ impl ShimSupervisor {
             None => None,
         };
 
-        let shim_path = self.resolve_shim(&req.shim_path, &config.platform, &config.model_arch)?;
+        let shim_path = self.resolve_shim(
+            &req.shim_path,
+            &config.platform,
+            &config.model_arch,
+            &config.quant,
+        )?;
         let port = match req.port {
             Some(p) if p > 0 => p,
             _ => allocate_free_port()?,
@@ -268,6 +273,7 @@ impl ShimSupervisor {
         override_path: &Option<PathBuf>,
         platform: &Platform,
         model_arch: &str,
+        quant: &str,
     ) -> Result<PathBuf> {
         if let Some(p) = override_path {
             if !p.exists() {
@@ -278,27 +284,34 @@ impl ShimSupervisor {
         // Architecture-specific shim lookup (built-in core shims + convention-based
         // plugin shims `bare-shim-<arch>` discovered in BARE_SHIM_DIR, /usr/lib/runbare/shims,
         // sibling dir, or PATH).
-        let plugin_candidate: Option<String> = match model_arch {
-            "inkling2_loop" => Some("bare-shim-inkling2".into()),
-            "qwen4_moe" | "qwen3_5_moe" | "qwen3_5_text" | "qwen3_5_dense" => {
-                Some("bare-shim-qwen4".into())
+        let plugin_candidate: Option<String> = if quant.eq_ignore_ascii_case("gguf")
+            && matches!(model_arch, "llama" | "qwen2" | "qwen3")
+        {
+            Some("bare-shim-gguf".into())
+        } else {
+            match model_arch {
+                "llama" | "qwen2" => Some("bare-shim-gguf".into()),
+                "inkling2_loop" => Some("bare-shim-inkling2".into()),
+                "qwen4_moe" | "qwen3_5_moe" | "qwen3_5_text" | "qwen3_5_dense" => {
+                    Some("bare-shim-qwen4".into())
+                }
+                "nomic_bert" | "nomic_embed" | "embed" => Some("bare-shim-embed".into()),
+                "glm_ocr" | "glmocr" => Some("bare-shim-glmocr".into()),
+                "qwen_image" | "qwen_image_edit" => Some("bare-shim-qwen-image".into()),
+                "lfm2_moe" => Some("runbare-lfm2-moe-cuda".into()),
+                "lfm3" => Some("runbare-lfm3".into()),
+                "nemotron3" => Some("runbare-nemotron3-cuda".into()),
+                "nanbeige" => Some("bare-shim-nanbeige".into()),
+                other
+                    if !other.is_empty()
+                        && other
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+                {
+                    Some(format!("bare-shim-{}", other.replace('_', "-")))
+                }
+                _ => None,
             }
-            "nomic_bert" | "nomic_embed" | "embed" => Some("bare-shim-embed".into()),
-            "glm_ocr" | "glmocr" => Some("bare-shim-glmocr".into()),
-            "qwen_image" | "qwen_image_edit" => Some("bare-shim-qwen-image".into()),
-            "lfm2_moe" => Some("runbare-lfm2-moe-cuda".into()),
-            "lfm3" => Some("runbare-lfm3".into()),
-            "nemotron3" => Some("runbare-nemotron3-cuda".into()),
-            "nanbeige" => Some("bare-shim-nanbeige".into()),
-            other
-                if !other.is_empty()
-                    && other
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
-            {
-                Some(format!("bare-shim-{}", other.replace('_', "-")))
-            }
-            _ => None,
         };
         if let Some(arch_shim) = plugin_candidate.as_deref() {
             if let Ok(shim_dir) = std::env::var("BARE_SHIM_DIR") {
@@ -553,6 +566,22 @@ fn build_shim_command(shim_path: &Path, spec: &ShimBundleSpec, spec_path: &Path)
         } else if spec.config.use_spec {
             cmd.arg("--spec");
         }
+    } else if fname == "bare-shim-gguf" {
+        cmd.arg("--port")
+            .arg(spec.listen_port.to_string())
+            .arg("--host")
+            .arg(&spec.listen_host)
+            .arg("--model")
+            .arg(&spec.weights_path)
+            .arg("--ctx")
+            .arg(spec.config.ctx_len.to_string())
+            .arg("--model-id")
+            .arg(
+                spec.config
+                    .model_alias
+                    .as_deref()
+                    .unwrap_or(&spec.image_ref),
+            );
     } else if fname.starts_with("bare-shim-")
         && fname != "bare-shim-kvm"
         && fname != "bare-shim-mock"
