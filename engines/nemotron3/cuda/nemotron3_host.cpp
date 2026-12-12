@@ -543,6 +543,36 @@ struct Nemotron3Engine {
         }
         pos += B;
 
+        if (hasMtp && B > 1 && mtpPos + (B - 1) < ctxCap) {
+            rb_nem3_rmsnorm_bf16(d_H, normFW, d_norm, B, D, EPS);
+            uint32_t nMtp = B - 1;
+            rb_nem3_embed_bf16(embedW, d_ids + 1, d_delta, nMtp, D);
+            rb_nem3_rmsnorm_bf16(d_delta, mtp.enorm, d_ao, nMtp, D, EPS);
+            rb_nem3_rmsnorm_bf16(d_norm,  mtp.hnorm, d_q,  nMtp, D, EPS);
+            rb_nem3_concat_bf16(d_ao, d_q, d_m_in, nMtp, D);
+            run_linear(mtp.eh_proj, d_m_in, d_m_y, nMtp, D, 2 * D);
+            rb_nem3_rmsnorm_bf16(d_m_y, mtp.l0_norm, d_ao, nMtp, D, EPS);
+            run_linear(mtp.l0_k, d_ao, d_k, nMtp, ATTN_HKV * ATTN_HD, D);
+            run_linear(mtp.l0_v, d_ao, d_v, nMtp, ATTN_HKV * ATTN_HD, D);
+            rb_nem3_kv_append_bf16(d_k, d_v, mtpKCache, mtpVCache, mtpPos, nMtp, ATTN_HKV, ATTN_HD);
+            mtpPos += nMtp;
+            if (!computeLastLogit) {
+                rb_nem3_sync();
+                return 0;
+            }
+            uint8_t* lastNorm = (uint8_t*)d_norm + (size_t)(B - 1) * D * 2;
+            rb_nem3_memcpy_d2d(d_lastH, lastNorm, (size_t)D * 2);
+            if (lmHead.kind == nem3_cache::KIND_FP8) {
+                rb_nem3_lm_head_fp8_argmax(lmHead.w, lmHead.scale, lastNorm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
+            } else {
+                rb_nem3_lm_head_bf16_argmax(lmHead.w, lastNorm, d_partVal, d_partIdx, d_outIds, 1, V, D, NUM_LM_TG);
+            }
+            rb_nem3_sync();
+            int32_t out = 0;
+            rb_nem3_memcpy_d2h(&out, d_outIds, sizeof(int32_t));
+            return out;
+        }
+
         if (!computeLastLogit) {
             rb_nem3_sync();
             return 0;
@@ -838,7 +868,7 @@ struct Nemotron3Engine {
         return preds;
     }
 
-    void commit_verify(uint32_t acceptedCount) {
+    void commit_verify(uint32_t acceptedCount, int32_t bonusTok = -1) {
         // 0-copy pointer-swap commit!
         for (uint32_t mi = 0; mi < numMamba; ++mi) {
             curSlot[mi] = (curSlot[mi] + acceptedCount) % RING_SLOTS;
@@ -847,6 +877,19 @@ struct Nemotron3Engine {
         if (hasMtp) {
             uint8_t* accH = (uint8_t*)d_norm + (size_t)(acceptedCount - 1) * D * 2;
             rb_nem3_memcpy_d2d(d_lastH, accH, (size_t)D * 2);
+            if (bonusTok >= 0 && acceptedCount >= 2 && acceptedCount == (uint32_t)draftK + 1 && mtpPos + (uint32_t)draftK < ctxCap) {
+                uint8_t* prevH = (uint8_t*)d_norm + (size_t)(acceptedCount - 2) * D * 2;
+                rb_nem3_memcpy_h2d(d_ids, &bonusTok, sizeof(int32_t));
+                rb_nem3_embed_bf16(embedW, d_ids, d_mtp_e, 1, D);
+                rb_nem3_rmsnorm_bf16(d_mtp_e, mtp.enorm, d_mtp_en, 1, D, EPS);
+                rb_nem3_rmsnorm_bf16(prevH,   mtp.hnorm, d_mtp_hn, 1, D, EPS);
+                rb_nem3_concat_bf16(d_mtp_en, d_mtp_hn, d_mtp_eh, 1, D);
+                run_linear(mtp.eh_proj, d_mtp_eh, d_mtp_h, 1, D, 2 * D);
+                rb_nem3_rmsnorm_bf16(d_mtp_h, mtp.l0_norm, d_mtp_e, 1, D, EPS);
+                run_linear(mtp.l0_k, d_mtp_e, d_k, 1, ATTN_HKV * ATTN_HD, D);
+                run_linear(mtp.l0_v, d_mtp_e, d_v, 1, ATTN_HKV * ATTN_HD, D);
+                rb_nem3_kv_append_bf16(d_k, d_v, mtpKCache, mtpVCache, mtpPos + (uint32_t)draftK, 1, ATTN_HKV, ATTN_HD);
+            }
             mtpPos += acceptedCount;
             if (mtpPos >= ctxCap - 4) mtpPos = 0;
         }
@@ -1177,7 +1220,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                engine.commit_verify(accCnt);
+                engine.commit_verify(accCnt, nextTok);
                 cur = nextTok;
             }
         }
