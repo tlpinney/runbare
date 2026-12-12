@@ -26,6 +26,21 @@ mkdir -p ~/.local/libexec/runbare
 tar -xzf runbare-nemotron3-sm121-v0.1.15.tar.gz -C ~/.local/libexec/runbare
 ```
 
+#### Optional: Build the CUDA Kernel Library from Source
+The Nemotron-3 CUDA kernels are open-source (Apache-2.0) in [**`tlpinney/runbare-shims`**](https://github.com/tlpinney/runbare-shims):
+
+```bash
+git clone https://github.com/tlpinney/runbare-shims.git
+cd runbare-shims
+
+# Native build on DGX Spark (CUDA Toolkit 13.0+)
+make nemotron3-native ARCH=sm_121
+cp build/librunbare_nemotron3_cuda.so ~/.local/libexec/runbare/
+
+# Or cross-compile via Docker from macOS / x86_64
+make nemotron3-cuda-sm121
+```
+
 ### 2. Download & Pack NVIDIA's Official NVFP4 Checkpoint Locally
 ```bash
 mkdir -p ~/nemotron3-super-120b && cd ~/nemotron3-super-120b
