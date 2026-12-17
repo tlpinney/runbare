@@ -1,0 +1,1243 @@
+//! ComfyUI-compatible HTTP + WebSocket API (`--comfy-listen 127.0.0.1:8188`) for `bared`.
+//!
+//! Covers the core ComfyUI wire protocol (`/prompt`, `/queue`, `/history`, `/upload/image`,
+//! `/view`, `/ws`, `/interrupt`, `/free`, `/object_info`, `/system_stats`, `/models`):
+//! - **Native fast path:** Recognizes supported ComfyUI subgraphs (Qwen Image Edit, Qwen Image,
+//!   Flux, SDXL/SD3 T2I & img2img) and lowers them directly into zero-Python `bared` shims.
+//! - **Long-tail fallback:** If `--comfy-fallback <url>` is configured and a workflow contains
+//!   unsupported/custom Python nodes, proxies to a managed scale-to-zero ComfyUI backend.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::{Mutex, broadcast};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::metrics::read_available_mem_bytes;
+use crate::proxy::{ProxyState, ensure_vm_running, resolve_model_for_proxy};
+
+// ============================================================================
+// State & Job Types
+// ============================================================================
+
+#[derive(Clone)]
+pub struct ComfyState {
+    pub proxy: ProxyState,
+    pub input_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub temp_dir: PathBuf,
+    /// Optional fallback ComfyUI upstream (e.g. `http://127.0.0.1:18188`) for long-tail nodes.
+    pub fallback_url: Option<String>,
+    pub inner: Arc<ComfyRuntime>,
+}
+
+pub struct ComfyRuntime {
+    pub next_number: AtomicU64,
+    pub interrupt_flag: AtomicBool,
+    pub queue_running: Mutex<Option<QueuedPrompt>>,
+    pub queue_pending: Mutex<VecDeque<QueuedPrompt>>,
+    pub history: Mutex<HashMap<String, Value>>,
+    pub ws_tx: broadcast::Sender<String>,
+    pub notify_worker: tokio::sync::Notify,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueuedPrompt {
+    pub number: u64,
+    pub prompt_id: String,
+    pub client_id: String,
+    pub prompt: Map<String, Value>,
+    pub lowered: LoweredImageJob,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoweredImageJob {
+    pub save_node_id: String,
+    pub filename_prefix: String,
+    pub is_edit: bool,
+    pub model: String,
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub cfg_scale: f32,
+    pub seed: u64,
+    pub sampler: String,
+    pub scheduler: String,
+    pub shift: f32,
+    pub denoise: f32,
+    pub cfg_norm_strength: Option<f32>,
+    pub lora: Option<String>,
+    pub lora_strength: Option<f32>,
+    /// Input filenames under `input_dir` (1..3 references for edit / img2img).
+    pub ref_filenames: Vec<String>,
+}
+
+impl ComfyState {
+    pub fn new(proxy: ProxyState, comfy_dir: PathBuf, fallback_url: Option<String>) -> Self {
+        let input_dir = comfy_dir.join("input");
+        let output_dir = comfy_dir.join("output");
+        let temp_dir = comfy_dir.join("temp");
+        let _ = std::fs::create_dir_all(&input_dir);
+        let _ = std::fs::create_dir_all(&output_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let (ws_tx, _) = broadcast::channel(256);
+        let state = Self {
+            proxy,
+            input_dir,
+            output_dir,
+            temp_dir,
+            fallback_url: fallback_url.filter(|s| !s.trim().is_empty()),
+            inner: Arc::new(ComfyRuntime {
+                next_number: AtomicU64::new(1),
+                interrupt_flag: AtomicBool::new(false),
+                queue_running: Mutex::new(None),
+                queue_pending: Mutex::new(VecDeque::new()),
+                history: Mutex::new(HashMap::new()),
+                ws_tx,
+                notify_worker: tokio::sync::Notify::new(),
+            }),
+        };
+        let worker_state = state.clone();
+        tokio::spawn(async move {
+            comfy_worker_loop(worker_state).await;
+        });
+        state
+    }
+
+    fn emit_ws(&self, event_type: &str, data: Value) {
+        let msg = json!({ "type": event_type, "data": data }).to_string();
+        let _ = self.inner.ws_tx.send(msg);
+    }
+
+    async fn emit_status(&self) {
+        let running = self.inner.queue_running.lock().await.is_some() as usize;
+        let pending = self.inner.queue_pending.lock().await.len();
+        self.emit_ws(
+            "status",
+            json!({ "status": { "exec_info": { "queue_remaining": running + pending } } }),
+        );
+    }
+}
+
+pub fn comfy_router(state: ComfyState) -> Router {
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/prompt", get(get_prompt_status).post(post_prompt))
+        .route("/queue", get(get_queue).post(post_queue))
+        .route("/history", get(get_history_all).post(post_history))
+        .route("/history/{prompt_id}", get(get_history_one))
+        .route(
+            "/upload/image",
+            post(upload_image).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/upload/mask",
+            post(upload_image).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/view", get(view_file))
+        .route("/interrupt", post(post_interrupt))
+        .route("/free", post(post_free))
+        .route("/object_info", get(get_object_info_all))
+        .route("/object_info/{node_class}", get(get_object_info_one))
+        .route("/system_stats", get(get_system_stats))
+        .route("/models", get(get_models_root))
+        .route("/models/{folder}", get(get_models_folder))
+        .with_state(state)
+}
+
+// ============================================================================
+// Graph Lowering Engine (ComfyUI API JSON -> Native runbare Image/Edit Job)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LowerError {
+    InvalidGraph(String),
+    UnsupportedNode(String),
+}
+
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LowerError::InvalidGraph(s) => write!(f, "invalid ComfyUI graph: {s}"),
+            LowerError::UnsupportedNode(s) => write!(f, "unsupported ComfyUI node: {s}"),
+        }
+    }
+}
+
+fn node_class(node: &Value) -> &str {
+    node.get("class_type").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+fn node_inputs(node: &Value) -> Option<&Map<String, Value>> {
+    node.get("inputs").and_then(|v| v.as_object())
+}
+
+fn link_target(inputs: &Map<String, Value>, key: &str) -> Option<String> {
+    let arr = inputs.get(key)?.as_array()?;
+    let id = arr.first()?;
+    if let Some(s) = id.as_str() {
+        Some(s.to_string())
+    } else if let Some(n) = id.as_u64() {
+        Some(n.to_string())
+    } else {
+        None
+    }
+}
+
+fn str_input(inputs: &Map<String, Value>, key: &str, default: &str) -> String {
+    inputs
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn f32_input(inputs: &Map<String, Value>, key: &str, default: f32) -> f32 {
+    inputs
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .map(|x| x as f32)
+        .unwrap_or(default)
+}
+
+fn u64_input(inputs: &Map<String, Value>, key: &str, default: u64) -> u64 {
+    inputs
+        .get(key)
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|x| x.max(0) as u64)))
+        .unwrap_or(default)
+}
+
+fn resolve_load_image(prompt: &Map<String, Value>, node_id: &str) -> Result<String, LowerError> {
+    let node = prompt
+        .get(node_id)
+        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {node_id}")))?;
+    match node_class(node) {
+        "LoadImage" => {
+            let inp = node_inputs(node)
+                .ok_or_else(|| LowerError::InvalidGraph(format!("LoadImage {node_id} missing inputs")))?;
+            let img = str_input(inp, "image", "");
+            if img.is_empty() {
+                return Err(LowerError::InvalidGraph(format!(
+                    "LoadImage {node_id} has empty image"
+                )));
+            }
+            Ok(img)
+        }
+        other => Err(LowerError::UnsupportedNode(other.to_string())),
+    }
+}
+
+struct ConditioningInfo {
+    text: String,
+    refs: Vec<String>,
+    is_qwen_edit: bool,
+}
+
+fn resolve_conditioning(
+    prompt: &Map<String, Value>,
+    node_id: &str,
+) -> Result<ConditioningInfo, LowerError> {
+    let node = prompt
+        .get(node_id)
+        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {node_id}")))?;
+    let cls = node_class(node);
+    let inp = node_inputs(node)
+        .ok_or_else(|| LowerError::InvalidGraph(format!("node {node_id} missing inputs")))?;
+    match cls {
+        "TextEncodeQwenImageEditPlus" | "TextEncodeQwenImageEdit" => {
+            let text = str_input(inp, "prompt", "");
+            let mut refs = Vec::new();
+            for key in ["image1", "image2", "image3", "image"] {
+                if let Some(img_id) = link_target(inp, key) {
+                    refs.push(resolve_load_image(prompt, &img_id)?);
+                }
+            }
+            Ok(ConditioningInfo {
+                text,
+                refs,
+                is_qwen_edit: true,
+            })
+        }
+        "CLIPTextEncode" => Ok(ConditioningInfo {
+            text: str_input(inp, "text", ""),
+            refs: Vec::new(),
+            is_qwen_edit: false,
+        }),
+        "ConditioningZeroOut" => Ok(ConditioningInfo {
+            text: String::new(),
+            refs: Vec::new(),
+            is_qwen_edit: false,
+        }),
+        other => Err(LowerError::UnsupportedNode(other.to_string())),
+    }
+}
+
+#[derive(Default)]
+struct ModelChain {
+    raw_name: String,
+    shift: Option<f32>,
+    cfg_norm_strength: Option<f32>,
+    lora: Option<String>,
+    lora_strength: Option<f32>,
+}
+
+fn resolve_model_chain(
+    prompt: &Map<String, Value>,
+    start_id: &str,
+) -> Result<ModelChain, LowerError> {
+    let mut chain = ModelChain::default();
+    let mut cur = start_id.to_string();
+    for _ in 0..16 {
+        let node = prompt
+            .get(&cur)
+            .ok_or_else(|| LowerError::InvalidGraph(format!("missing model node {cur}")))?;
+        let cls = node_class(node);
+        let inp = node_inputs(node)
+            .ok_or_else(|| LowerError::InvalidGraph(format!("node {cur} missing inputs")))?;
+        match cls {
+            "UNETLoader" => {
+                chain.raw_name = str_input(inp, "unet_name", "");
+                return Ok(chain);
+            }
+            "CheckpointLoaderSimple" => {
+                chain.raw_name = str_input(inp, "ckpt_name", "");
+                return Ok(chain);
+            }
+            "ModelSamplingAuraFlow" | "ModelSamplingSD3" | "ModelSamplingFlux" => {
+                chain.shift = Some(f32_input(inp, "shift", 3.1));
+                cur = link_target(inp, "model")
+                    .ok_or_else(|| LowerError::InvalidGraph(format!("{cls} missing model link")))?;
+            }
+            "CFGNorm" => {
+                chain.cfg_norm_strength = Some(f32_input(inp, "strength", 1.0));
+                cur = link_target(inp, "model")
+                    .ok_or_else(|| LowerError::InvalidGraph("CFGNorm missing model link".into()))?;
+            }
+            "LoraLoader" | "LoraLoaderModelOnly" => {
+                let name = str_input(inp, "lora_name", "");
+                if !name.is_empty() {
+                    chain.lora = Some(name);
+                    chain.lora_strength = Some(f32_input(inp, "strength_model", 1.0));
+                }
+                cur = link_target(inp, "model")
+                    .ok_or_else(|| LowerError::InvalidGraph(format!("{cls} missing model link")))?;
+            }
+            other => return Err(LowerError::UnsupportedNode(other.to_string())),
+        }
+    }
+    Err(LowerError::InvalidGraph("model chain exceeded depth 16".into()))
+}
+
+fn map_model_name(raw_name: &str, is_edit: bool) -> String {
+    let lower = raw_name.to_ascii_lowercase();
+    if lower.contains("qwen") && (lower.contains("edit") || is_edit) {
+        "qwen-image-edit:latest".to_string()
+    } else if lower.contains("qwen") {
+        "qwen-image:latest".to_string()
+    } else if lower.contains("flux") {
+        "flux:latest".to_string()
+    } else if is_edit {
+        "qwen-image-edit:latest".to_string()
+    } else {
+        "qwen-image:latest".to_string()
+    }
+}
+
+/// Lower a ComfyUI API workflow JSON into a native `runbare` image generation/edit job.
+pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob, LowerError> {
+    // 1. Find terminal SaveImage or PreviewImage node
+    let (save_id, save_node) = prompt
+        .iter()
+        .find(|(_, v)| matches!(node_class(v), "SaveImage" | "PreviewImage"))
+        .ok_or_else(|| LowerError::UnsupportedNode("no SaveImage/PreviewImage terminal node".into()))?;
+    let save_inp = node_inputs(save_node)
+        .ok_or_else(|| LowerError::InvalidGraph("SaveImage missing inputs".into()))?;
+    let filename_prefix = str_input(save_inp, "filename_prefix", "ComfyUI");
+
+    // 2. Follow images -> VAEDecode -> samples -> KSampler
+    let dec_id = link_target(save_inp, "images")
+        .ok_or_else(|| LowerError::InvalidGraph("SaveImage missing images link".into()))?;
+    let dec_node = prompt
+        .get(&dec_id)
+        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {dec_id}")))?;
+    if node_class(dec_node) != "VAEDecode" {
+        return Err(LowerError::UnsupportedNode(node_class(dec_node).to_string()));
+    }
+    let dec_inp = node_inputs(dec_node)
+        .ok_or_else(|| LowerError::InvalidGraph("VAEDecode missing inputs".into()))?;
+    let ks_id = link_target(dec_inp, "samples")
+        .ok_or_else(|| LowerError::InvalidGraph("VAEDecode missing samples link".into()))?;
+    let ks_node = prompt
+        .get(&ks_id)
+        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {ks_id}")))?;
+    let ks_cls = node_class(ks_node);
+    if !matches!(ks_cls, "KSampler" | "KSamplerAdvanced") {
+        return Err(LowerError::UnsupportedNode(ks_cls.to_string()));
+    }
+    let ks_inp = node_inputs(ks_node)
+        .ok_or_else(|| LowerError::InvalidGraph("KSampler missing inputs".into()))?;
+
+    // 3. Sampler params
+    let steps = u64_input(ks_inp, "steps", 20) as u32;
+    let cfg_scale = f32_input(ks_inp, "cfg", 4.0);
+    let seed = u64_input(ks_inp, "seed", u64_input(ks_inp, "noise_seed", 0));
+    let sampler = str_input(ks_inp, "sampler_name", "euler");
+    let scheduler = str_input(ks_inp, "scheduler", "simple");
+    let denoise = f32_input(ks_inp, "denoise", 1.0);
+
+    // 4. Model chain
+    let model_id = link_target(ks_inp, "model")
+        .ok_or_else(|| LowerError::InvalidGraph("KSampler missing model link".into()))?;
+    let model_chain = resolve_model_chain(prompt, &model_id)?;
+
+    // 5. Positive & negative conditioning
+    let pos_id = link_target(ks_inp, "positive")
+        .ok_or_else(|| LowerError::InvalidGraph("KSampler missing positive link".into()))?;
+    let pos_cond = resolve_conditioning(prompt, &pos_id)?;
+    let neg_cond = if let Some(neg_id) = link_target(ks_inp, "negative") {
+        resolve_conditioning(prompt, &neg_id)?
+    } else {
+        ConditioningInfo {
+            text: String::new(),
+            refs: Vec::new(),
+            is_qwen_edit: false,
+        }
+    };
+
+    // 6. Latent image (EmptySD3LatentImage / EmptyLatentImage OR VAEEncode(LoadImage) for img2img)
+    let lat_id = link_target(ks_inp, "latent_image")
+        .ok_or_else(|| LowerError::InvalidGraph("KSampler missing latent_image link".into()))?;
+    let lat_node = prompt
+        .get(&lat_id)
+        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {lat_id}")))?;
+    let lat_cls = node_class(lat_node);
+    let lat_inp = node_inputs(lat_node)
+        .ok_or_else(|| LowerError::InvalidGraph("latent node missing inputs".into()))?;
+
+    let mut width = 1024u32;
+    let mut height = 1024u32;
+    let mut ref_filenames = pos_cond.refs;
+    match lat_cls {
+        "EmptySD3LatentImage" | "EmptyLatentImage" => {
+            width = u64_input(lat_inp, "width", 1024) as u32;
+            height = u64_input(lat_inp, "height", 1024) as u32;
+        }
+        "VAEEncode" => {
+            let img_id = link_target(lat_inp, "pixels")
+                .ok_or_else(|| LowerError::InvalidGraph("VAEEncode missing pixels link".into()))?;
+            let img_name = resolve_load_image(prompt, &img_id)?;
+            if ref_filenames.is_empty() {
+                ref_filenames.push(img_name);
+            } else if ref_filenames[0] != img_name {
+                ref_filenames.insert(0, img_name);
+            }
+        }
+        other => return Err(LowerError::UnsupportedNode(other.to_string())),
+    }
+
+    let is_edit = pos_cond.is_qwen_edit || !ref_filenames.is_empty();
+    let model = map_model_name(&model_chain.raw_name, is_edit);
+
+    Ok(LoweredImageJob {
+        save_node_id: save_id.clone(),
+        filename_prefix,
+        is_edit,
+        model,
+        prompt: pos_cond.text,
+        negative_prompt: neg_cond.text,
+        width,
+        height,
+        steps,
+        cfg_scale,
+        seed,
+        sampler,
+        scheduler,
+        shift: model_chain.shift.unwrap_or(3.1),
+        denoise,
+        cfg_norm_strength: model_chain.cfg_norm_strength,
+        lora: model_chain.lora,
+        lora_strength: model_chain.lora_strength,
+        ref_filenames,
+    })
+}
+
+// ============================================================================
+// Background Worker (Executes Queued Native Jobs via bared Shims)
+// ============================================================================
+
+async fn comfy_worker_loop(state: ComfyState) {
+    loop {
+        let next_job = {
+            let mut pend = state.inner.queue_pending.lock().await;
+            pend.pop_front()
+        };
+        let Some(job) = next_job else {
+            state.inner.notify_worker.notified().await;
+            continue;
+        };
+
+        state.inner.interrupt_flag.store(false, Ordering::SeqCst);
+        {
+            let mut run = state.inner.queue_running.lock().await;
+            *run = Some(job.clone());
+        }
+        state.emit_status().await;
+        state.emit_ws(
+            "execution_start",
+            json!({ "prompt_id": job.prompt_id }),
+        );
+        state.emit_ws(
+            "executing",
+            json!({ "node": job.lowered.save_node_id, "prompt_id": job.prompt_id }),
+        );
+
+        let result = execute_lowered_job(&state, &job).await;
+        {
+            let mut run = state.inner.queue_running.lock().await;
+            *run = None;
+        }
+
+        match result {
+            Ok((filename, usage)) => {
+                let outputs = json!({
+                    job.lowered.save_node_id.clone(): {
+                        "images": [{
+                            "filename": filename,
+                            "subfolder": "",
+                            "type": "output"
+                        }]
+                    }
+                });
+                let hist_entry = json!({
+                    "prompt": [job.number, job.prompt_id, job.prompt, { "client_id": job.client_id }, [job.lowered.save_node_id]],
+                    "outputs": outputs,
+                    "status": {
+                        "status_str": "success",
+                        "completed": true,
+                        "messages": [["execution_success", { "prompt_id": job.prompt_id }]]
+                    },
+                    "usage": usage
+                });
+                state
+                    .inner
+                    .history
+                    .lock()
+                    .await
+                    .insert(job.prompt_id.clone(), hist_entry);
+                state.emit_ws(
+                    "executed",
+                    json!({
+                        "node": job.lowered.save_node_id,
+                        "output": { "images": [{ "filename": filename, "subfolder": "", "type": "output" }] },
+                        "prompt_id": job.prompt_id
+                    }),
+                );
+                state.emit_ws(
+                    "executing",
+                    json!({ "node": Value::Null, "prompt_id": job.prompt_id }),
+                );
+            }
+            Err(err_msg) => {
+                warn!(prompt_id = %job.prompt_id, error = %err_msg, "comfy native job failed");
+                let hist_entry = json!({
+                    "prompt": [job.number, job.prompt_id, job.prompt, { "client_id": job.client_id }, [job.lowered.save_node_id]],
+                    "outputs": {},
+                    "status": {
+                        "status_str": "error",
+                        "completed": false,
+                        "messages": [["execution_error", { "prompt_id": job.prompt_id, "exception_message": err_msg }]]
+                    }
+                });
+                state
+                    .inner
+                    .history
+                    .lock()
+                    .await
+                    .insert(job.prompt_id.clone(), hist_entry);
+                state.emit_ws(
+                    "execution_error",
+                    json!({
+                        "prompt_id": job.prompt_id,
+                        "node_id": job.lowered.save_node_id,
+                        "exception_message": err_msg
+                    }),
+                );
+            }
+        }
+        state.emit_status().await;
+    }
+}
+
+async fn execute_lowered_job(
+    state: &ComfyState,
+    job: &QueuedPrompt,
+) -> Result<(String, Value), String> {
+    let j = &job.lowered;
+    let resolved_model = resolve_model_for_proxy(&state.proxy, &j.model, false).await;
+    let vm = ensure_vm_running(&state.proxy, &resolved_model)
+        .await
+        .map_err(|(_, m)| m)?;
+    state.proxy.metrics.on_request_start(&vm.id);
+
+    // Load & base64-encode reference images from input_dir
+    let mut b64_refs = Vec::with_capacity(j.ref_filenames.len());
+    for fname in &j.ref_filenames {
+        let path = safe_join(&state.input_dir, fname)
+            .ok_or_else(|| format!("invalid reference image path: {fname}"))?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("failed to read input image {}: {e}", path.display()))?;
+        b64_refs.push(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    }
+
+    let endpoint_path = if j.is_edit {
+        "/v1/images/edits"
+    } else {
+        "/v1/images/generations"
+    };
+    let mut payload = json!({
+        "model": resolved_model,
+        "prompt": j.prompt,
+        "negative_prompt": j.negative_prompt,
+        "size": format!("{}x{}", j.width, j.height),
+        "steps": j.steps,
+        "cfg_scale": j.cfg_scale,
+        "seed": j.seed,
+        "sampler": j.sampler,
+        "scheduler": j.scheduler,
+        "shift": j.shift,
+        "denoise": j.denoise,
+    });
+    if !b64_refs.is_empty() {
+        payload["images"] = json!(b64_refs);
+    }
+    if let Some(ref lora) = j.lora {
+        payload["lora"] = json!(lora);
+        if let Some(ls) = j.lora_strength {
+            payload["lora_strength"] = json!(ls);
+        }
+    }
+
+    let url = format!("{}{}", vm.endpoint, endpoint_path);
+    let resp = state.proxy.http.post(&url).json(&payload).send().await;
+    state.proxy.metrics.on_request_end(&vm.id, None);
+    let resp = resp.map_err(|e| format!("upstream shim error: {e}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("upstream shim returned {st}: {txt}"));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid JSON from upstream shim: {e}"))?;
+    let b64 = body["data"][0]["b64_json"]
+        .as_str()
+        .ok_or_else(|| "upstream response missing data[0].b64_json".to_string())?;
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("failed to decode b64_json: {e}"))?;
+
+    let prefix = sanitize_filename_prefix(&j.filename_prefix);
+    let out_name = format!("{prefix}_{:05}_.png", job.number);
+    let out_path = state.output_dir.join(&out_name);
+    tokio::fs::write(&out_path, &png_bytes)
+        .await
+        .map_err(|e| format!("failed to write output PNG: {e}"))?;
+    info!(prompt_id = %job.prompt_id, file = %out_name, bytes = png_bytes.len(), "comfy native job completed");
+    Ok((out_name, body.get("usage").cloned().unwrap_or(Value::Null)))
+}
+
+// ============================================================================
+// HTTP & WebSocket Handlers
+// ============================================================================
+
+#[derive(Deserialize)]
+struct PromptRequest {
+    prompt: Map<String, Value>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    prompt_id: Option<String>,
+}
+
+async fn post_prompt(State(state): State<ComfyState>, Json(req): Json<PromptRequest>) -> Response {
+    match lower_comfy_graph(&req.prompt) {
+        Ok(lowered) => {
+            let prompt_id = req
+                .prompt_id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let number = state.inner.next_number.fetch_add(1, Ordering::SeqCst);
+            let job = QueuedPrompt {
+                number,
+                prompt_id: prompt_id.clone(),
+                client_id: req.client_id.unwrap_or_default(),
+                prompt: req.prompt,
+                lowered,
+            };
+            state.inner.queue_pending.lock().await.push_back(job);
+            state.inner.notify_worker.notify_one();
+            state.emit_status().await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "prompt_id": prompt_id,
+                    "number": number,
+                    "node_errors": {}
+                })),
+            )
+                .into_response()
+        }
+        Err(LowerError::UnsupportedNode(reason)) => {
+            if let Some(ref fb) = state.fallback_url {
+                info!(reason = %reason, fallback = %fb, "proxying long-tail ComfyUI workflow to fallback");
+                let url = format!("{}/prompt", fb.trim_end_matches('/'));
+                let body = json!({
+                    "prompt": req.prompt,
+                    "client_id": req.client_id.unwrap_or_default()
+                });
+                return match state.proxy.http.post(&url).json(&body).send().await {
+                    Ok(r) => {
+                        let st = StatusCode::from_u16(r.status().as_u16())
+                            .unwrap_or(StatusCode::BAD_GATEWAY);
+                        let txt = r.text().await.unwrap_or_default();
+                        (st, [(header::CONTENT_TYPE, "application/json")], txt).into_response()
+                    }
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": { "type": "fallback_error", "message": e.to_string() } })),
+                    )
+                        .into_response(),
+                };
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "type": "unsupported_node",
+                        "message": format!("Workflow uses unsupported node ({reason}) and no --comfy-fallback is configured")
+                    },
+                    "node_errors": {}
+                })),
+            )
+                .into_response()
+        }
+        Err(LowerError::InvalidGraph(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": { "type": "invalid_prompt", "message": msg },
+                "node_errors": {}
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_prompt_status(State(state): State<ComfyState>) -> Json<Value> {
+    let running = state.inner.queue_running.lock().await.is_some() as usize;
+    let pending = state.inner.queue_pending.lock().await.len();
+    Json(json!({ "exec_info": { "queue_remaining": running + pending } }))
+}
+
+fn format_queue_item(job: &QueuedPrompt) -> Value {
+    json!([
+        job.number,
+        job.prompt_id,
+        job.prompt,
+        { "client_id": job.client_id },
+        [job.lowered.save_node_id]
+    ])
+}
+
+async fn get_queue(State(state): State<ComfyState>) -> Json<Value> {
+    let running: Vec<Value> = state
+        .inner
+        .queue_running
+        .lock()
+        .await
+        .iter()
+        .map(format_queue_item)
+        .collect();
+    let pending: Vec<Value> = state
+        .inner
+        .queue_pending
+        .lock()
+        .await
+        .iter()
+        .map(format_queue_item)
+        .collect();
+    Json(json!({ "queue_running": running, "queue_pending": pending }))
+}
+
+#[derive(Deserialize)]
+struct QueuePost {
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    delete: Vec<String>,
+}
+
+async fn post_queue(State(state): State<ComfyState>, Json(req): Json<QueuePost>) -> StatusCode {
+    let mut pend = state.inner.queue_pending.lock().await;
+    if req.clear {
+        pend.clear();
+    }
+    if !req.delete.is_empty() {
+        pend.retain(|j| !req.delete.contains(&j.prompt_id));
+    }
+    drop(pend);
+    state.emit_status().await;
+    StatusCode::OK
+}
+
+async fn get_history_all(State(state): State<ComfyState>) -> Json<Value> {
+    let hist = state.inner.history.lock().await;
+    Json(Value::Object(
+        hist.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    ))
+}
+
+async fn get_history_one(
+    State(state): State<ComfyState>,
+    AxumPath(prompt_id): AxumPath<String>,
+) -> Response {
+    if let Some(entry) = state.inner.history.lock().await.get(&prompt_id).cloned() {
+        return Json(json!({ prompt_id: entry })).into_response();
+    }
+    if let Some(ref fb) = state.fallback_url {
+        let url = format!("{}/history/{prompt_id}", fb.trim_end_matches('/'));
+        if let Ok(r) = state.proxy.http.get(&url).send().await {
+            let st = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
+            let txt = r.text().await.unwrap_or_else(|_| "{}".into());
+            return (st, [(header::CONTENT_TYPE, "application/json")], txt).into_response();
+        }
+    }
+    Json(json!({})).into_response()
+}
+
+#[derive(Deserialize)]
+struct HistoryPost {
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    delete: Vec<String>,
+}
+
+async fn post_history(State(state): State<ComfyState>, Json(req): Json<HistoryPost>) -> StatusCode {
+    let mut hist = state.inner.history.lock().await;
+    if req.clear {
+        hist.clear();
+    }
+    for id in req.delete {
+        hist.remove(&id);
+    }
+    StatusCode::OK
+}
+
+async fn upload_image(
+    State(state): State<ComfyState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let boundary = match multer::parse_boundary(ct) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid multipart boundary: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(body) });
+    let mut mp = multer::Multipart::new(stream, boundary);
+
+    let mut filename = format!("upload_{}.png", Uuid::new_v4().simple());
+    let mut subfolder = String::new();
+    let mut img_bytes: Option<Vec<u8>> = None;
+
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "image" => {
+                if let Some(f) = field.file_name() {
+                    if !f.is_empty() {
+                        filename = f.to_string();
+                    }
+                }
+                if let Ok(b) = field.bytes().await {
+                    img_bytes = Some(b.to_vec());
+                }
+            }
+            "subfolder" => {
+                if let Ok(s) = field.text().await {
+                    subfolder = s;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(bytes) = img_bytes else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing image field" })),
+        )
+            .into_response();
+    };
+    let rel = if subfolder.is_empty() {
+        filename.clone()
+    } else {
+        format!("{subfolder}/{filename}")
+    };
+    let Some(dst) = safe_join(&state.input_dir, &rel) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid filename or subfolder" })),
+        )
+            .into_response();
+    };
+    if let Some(parent) = dst.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if let Err(e) = tokio::fs::write(&dst, &bytes).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to save upload: {e}") })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "name": filename, "subfolder": subfolder, "type": "input" })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ViewQuery {
+    filename: String,
+    #[serde(default)]
+    subfolder: String,
+    #[serde(rename = "type", default = "default_output_type")]
+    folder_type: String,
+}
+
+fn default_output_type() -> String {
+    "output".to_string()
+}
+
+async fn view_file(State(state): State<ComfyState>, Query(q): Query<ViewQuery>) -> Response {
+    let base = match q.folder_type.as_str() {
+        "input" => &state.input_dir,
+        "temp" => &state.temp_dir,
+        _ => &state.output_dir,
+    };
+    let rel = if q.subfolder.is_empty() {
+        q.filename.clone()
+    } else {
+        format!("{}/{}", q.subfolder, q.filename)
+    };
+    let Some(path) = safe_join(base, &rel) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mime = match Path::new(&q.filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "mp4" => "video/mp4",
+                "wav" => "audio/wav",
+                _ => "image/png",
+            };
+            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn post_interrupt(State(state): State<ComfyState>) -> StatusCode {
+    state.inner.interrupt_flag.store(true, Ordering::SeqCst);
+    StatusCode::OK
+}
+
+#[derive(Deserialize)]
+struct FreePost {
+    #[serde(default)]
+    unload_models: bool,
+    #[serde(default)]
+    free_memory: bool,
+}
+
+async fn post_free(State(state): State<ComfyState>, Json(req): Json<FreePost>) -> StatusCode {
+    if req.unload_models || req.free_memory {
+        let vms = state.proxy.supervisor.list().await;
+        for vm in vms {
+            let _ = state.proxy.supervisor.stop(&vm.id).await;
+        }
+    }
+    StatusCode::OK
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<ComfyState>) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: ComfyState) {
+    let mut rx = state.inner.ws_tx.subscribe();
+    let running = state.inner.queue_running.lock().await.is_some() as usize;
+    let pending = state.inner.queue_pending.lock().await.len();
+    let init = json!({
+        "type": "status",
+        "data": { "status": { "exec_info": { "queue_remaining": running + pending } } }
+    })
+    .to_string();
+    if socket.send(Message::Text(init.into())).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(txt) => {
+                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn get_system_stats() -> Json<Value> {
+    let avail = read_available_mem_bytes().unwrap_or(0);
+    Json(json!({
+        "system": {
+            "os": std::env::consts::OS,
+            "runtime": "runbare-bared",
+            "comfyui_version": "runbare-compat",
+            "ram_free": avail
+        },
+        "devices": [{
+            "name": "runbare-gpu0",
+            "type": "cuda",
+            "index": 0,
+            "vram_free": avail
+        }]
+    }))
+}
+
+async fn get_models_root() -> Json<Value> {
+    Json(json!(["unet", "diffusion_models", "clip", "vae", "loras", "checkpoints"]))
+}
+
+async fn get_models_folder(
+    State(state): State<ComfyState>,
+    AxumPath(_folder): AxumPath<String>,
+) -> Json<Value> {
+    let names: Vec<String> = state
+        .proxy
+        .store
+        .list_images()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.reference)
+        .collect();
+    Json(json!(names))
+}
+
+fn supported_object_info() -> Value {
+    json!({
+        "UNETLoader": { "category": "advanced/loaders", "output": ["MODEL"] },
+        "CLIPLoader": { "category": "advanced/loaders", "output": ["CLIP"] },
+        "VAELoader": { "category": "loaders", "output": ["VAE"] },
+        "CheckpointLoaderSimple": { "category": "loaders", "output": ["MODEL", "CLIP", "VAE"] },
+        "LoraLoader": { "category": "loaders", "output": ["MODEL", "CLIP"] },
+        "LoraLoaderModelOnly": { "category": "loaders", "output": ["MODEL"] },
+        "ModelSamplingAuraFlow": { "category": "advanced/model", "output": ["MODEL"] },
+        "ModelSamplingSD3": { "category": "advanced/model", "output": ["MODEL"] },
+        "CFGNorm": { "category": "advanced/guidance", "output": ["MODEL"] },
+        "LoadImage": { "category": "image", "output": ["IMAGE", "MASK"] },
+        "TextEncodeQwenImageEdit": { "category": "model/conditioning/qwen image", "output": ["CONDITIONING"] },
+        "TextEncodeQwenImageEditPlus": { "category": "model/conditioning/qwen image", "output": ["CONDITIONING"] },
+        "CLIPTextEncode": { "category": "conditioning", "output": ["CONDITIONING"] },
+        "EmptyLatentImage": { "category": "latent", "output": ["LATENT"] },
+        "EmptySD3LatentImage": { "category": "latent/sd3", "output": ["LATENT"] },
+        "VAEEncode": { "category": "latent", "output": ["LATENT"] },
+        "KSampler": { "category": "sampling", "output": ["LATENT"] },
+        "KSamplerAdvanced": { "category": "sampling", "output": ["LATENT"] },
+        "VAEDecode": { "category": "latent", "output": ["IMAGE"] },
+        "SaveImage": { "category": "image", "output": [] },
+        "PreviewImage": { "category": "image", "output": [] }
+    })
+}
+
+async fn get_object_info_all() -> Json<Value> {
+    Json(supported_object_info())
+}
+
+async fn get_object_info_one(AxumPath(node_class): AxumPath<String>) -> Json<Value> {
+    let all = supported_object_info();
+    if let Some(v) = all.get(&node_class) {
+        Json(json!({ node_class: v }))
+    } else {
+        Json(json!({}))
+    }
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn sanitize_filename_prefix(prefix: &str) -> String {
+    let cleaned: String = prefix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "ComfyUI".to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowers_qwen_image_edit_3ref_1664x928_workflow() {
+        let wf: Value = json!({
+            "unet": { "class_type": "UNETLoader", "inputs": { "unet_name": "qwen_image_edit_2511_fp8mixed.safetensors" } },
+            "clip": { "class_type": "CLIPLoader", "inputs": { "clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "type": "qwen_image" } },
+            "vae":  { "class_type": "VAELoader", "inputs": { "vae_name": "qwen_image_vae.safetensors" } },
+            "shift": { "class_type": "ModelSamplingAuraFlow", "inputs": { "model": ["unet", 0], "shift": 3.1 } },
+            "norm":  { "class_type": "CFGNorm", "inputs": { "model": ["shift", 0], "strength": 1.0 } },
+            "lat":   { "class_type": "EmptySD3LatentImage", "inputs": { "width": 1664, "height": 928, "batch_size": 1 } },
+            "img1":  { "class_type": "LoadImage", "inputs": { "image": "plate.png" } },
+            "img2":  { "class_type": "LoadImage", "inputs": { "image": "char_a.png" } },
+            "img3":  { "class_type": "LoadImage", "inputs": { "image": "char_b.png" } },
+            "pos":   { "class_type": "TextEncodeQwenImageEditPlus", "inputs": {
+                "clip": ["clip", 0], "prompt": "Painted film still at high noon",
+                "vae": ["vae", 0], "image1": ["img1", 0], "image2": ["img2", 0], "image3": ["img3", 0]
+            }},
+            "neg":   { "class_type": "TextEncodeQwenImageEditPlus", "inputs": {
+                "clip": ["clip", 0], "prompt": "photorealistic, watermark",
+                "vae": ["vae", 0], "image1": ["img1", 0], "image2": ["img2", 0], "image3": ["img3", 0]
+            }},
+            "ks":    { "class_type": "KSampler", "inputs": {
+                "model": ["norm", 0], "positive": ["pos", 0], "negative": ["neg", 0],
+                "latent_image": ["lat", 0], "seed": 7034, "steps": 40, "cfg": 4.0,
+                "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0
+            }},
+            "dec":   { "class_type": "VAEDecode", "inputs": { "samples": ["ks", 0], "vae": ["vae", 0] } },
+            "save":  { "class_type": "SaveImage", "inputs": { "images": ["dec", 0], "filename_prefix": "still" } }
+        });
+
+        let job = lower_comfy_graph(wf.as_object().unwrap()).expect("should lower");
+        assert!(job.is_edit);
+        assert_eq!(job.model, "qwen-image-edit:latest");
+        assert_eq!(job.width, 1664);
+        assert_eq!(job.height, 928);
+        assert_eq!(job.steps, 40);
+        assert!((job.cfg_scale - 4.0).abs() < 1e-5);
+        assert!((job.shift - 3.1).abs() < 1e-5);
+        assert!((job.denoise - 1.0).abs() < 1e-5);
+        assert_eq!(job.seed, 7034);
+        assert_eq!(job.cfg_norm_strength, Some(1.0));
+        assert_eq!(job.ref_filenames, vec!["plate.png", "char_a.png", "char_b.png"]);
+        assert_eq!(job.negative_prompt, "photorealistic, watermark");
+    }
+
+    #[test]
+    fn lowers_img2img_partial_denoise_and_lora() {
+        let wf: Value = json!({
+            "unet": { "class_type": "UNETLoader", "inputs": { "unet_name": "qwen_image_edit.safetensors" } },
+            "lora": { "class_type": "LoraLoaderModelOnly", "inputs": { "model": ["unet", 0], "lora_name": "film_style.safetensors", "strength_model": 0.75 } },
+            "img":  { "class_type": "LoadImage", "inputs": { "image": "base.png" } },
+            "enc":  { "class_type": "VAEEncode", "inputs": { "pixels": ["img", 0] } },
+            "pos":  { "class_type": "CLIPTextEncode", "inputs": { "text": "warm sunset" } },
+            "neg":  { "class_type": "CLIPTextEncode", "inputs": { "text": "blurry" } },
+            "ks":   { "class_type": "KSampler", "inputs": {
+                "model": ["lora", 0], "positive": ["pos", 0], "negative": ["neg", 0],
+                "latent_image": ["enc", 0], "seed": 42, "steps": 25, "cfg": 3.5,
+                "sampler_name": "euler", "scheduler": "simple", "denoise": 0.6
+            }},
+            "dec":  { "class_type": "VAEDecode", "inputs": { "samples": ["ks", 0] } },
+            "save": { "class_type": "SaveImage", "inputs": { "images": ["dec", 0], "filename_prefix": "edit" } }
+        });
+
+        let job = lower_comfy_graph(wf.as_object().unwrap()).expect("should lower");
+        assert!(job.is_edit);
+        assert!((job.denoise - 0.6).abs() < 1e-5);
+        assert_eq!(job.lora.as_deref(), Some("film_style.safetensors"));
+        assert_eq!(job.lora_strength, Some(0.75));
+        assert_eq!(job.ref_filenames, vec!["base.png"]);
+    }
+
+    #[test]
+    fn rejects_unknown_custom_node_for_fallback() {
+        let wf: Value = json!({
+            "1": { "class_type": "SomeObscureCustomPythonNode", "inputs": {} },
+            "save": { "class_type": "SaveImage", "inputs": { "images": ["1", 0] } }
+        });
+        let err = lower_comfy_graph(wf.as_object().unwrap()).unwrap_err();
+        assert_eq!(
+            err,
+            LowerError::UnsupportedNode("SomeObscureCustomPythonNode".into())
+        );
+    }
+}
