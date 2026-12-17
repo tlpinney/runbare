@@ -346,18 +346,25 @@ pub async fn run_with_router(
             boot_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             video_jobs: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         };
-        if let Some(addr) = openai_listen {
+        if let Some(addrs) = openai_listen {
             let mut proxy_app = openai_router(proxy_state.clone());
             if let Some(custom) = customize {
                 proxy_app = custom(proxy_app);
             }
-            let tcp = TcpListener::bind(&addr).await?;
-            info!(%addr, "bared OpenAI proxy listening");
-            tokio::spawn(async move {
-                if let Err(e) = axum::serve(tcp, proxy_app).await {
-                    tracing::error!(error = %e, "OpenAI proxy exited");
+            for raw in addrs.split(',') {
+                let addr = raw.trim();
+                if addr.is_empty() {
+                    continue;
                 }
-            });
+                let tcp = TcpListener::bind(addr).await?;
+                info!(%addr, "bared OpenAI proxy listening");
+                let app_clone = proxy_app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(tcp, app_clone).await {
+                        tracing::error!(error = %e, "OpenAI proxy exited");
+                    }
+                });
+            }
         }
         if let Some(addr) = ollama_listen {
             let ollama_app = openai_router(proxy_state);
