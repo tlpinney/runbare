@@ -293,6 +293,78 @@ fn str_input(inputs: &Map<String, Value>, key: &str, default: &str) -> String {
         .to_string()
 }
 
+fn resolve_primitive<'a>(
+    prompt: &'a Map<String, Value>,
+    inputs: &'a Map<String, Value>,
+    key: &str,
+) -> Option<&'a Value> {
+    let mut cur = inputs.get(key)?;
+    for _ in 0..4 {
+        let Some(arr) = cur.as_array() else {
+            return Some(cur);
+        };
+        let target_id = arr
+            .first()
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))?;
+        let node = prompt.get(&target_id)?;
+        let cls = node_class(node);
+        if !matches!(
+            cls,
+            "PrimitiveStringMultiline"
+                | "PrimitiveString"
+                | "PrimitiveInt"
+                | "PrimitiveFloat"
+                | "PrimitiveBoolean"
+                | "PrimitiveNode"
+                | "Reroute"
+        ) {
+            return None;
+        }
+        let n_inp = node_inputs(node)?;
+        cur = n_inp
+            .get("value")
+            .or_else(|| n_inp.get("string"))
+            .or_else(|| n_inp.get("text"))
+            .or_else(|| n_inp.values().next())?;
+    }
+    None
+}
+
+fn resolve_str_input(
+    prompt: &Map<String, Value>,
+    inputs: &Map<String, Value>,
+    key: &str,
+    default: &str,
+) -> String {
+    resolve_primitive(prompt, inputs, key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn resolve_f32_input(
+    prompt: &Map<String, Value>,
+    inputs: &Map<String, Value>,
+    key: &str,
+    default: f32,
+) -> f32 {
+    resolve_primitive(prompt, inputs, key)
+        .and_then(|v| v.as_f64())
+        .map(|x| x as f32)
+        .unwrap_or(default)
+}
+
+fn resolve_u64_input(
+    prompt: &Map<String, Value>,
+    inputs: &Map<String, Value>,
+    key: &str,
+    default: u64,
+) -> u64 {
+    resolve_primitive(prompt, inputs, key)
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|x| x.max(0) as u64)))
+        .unwrap_or(default)
+}
+
 fn f32_input(inputs: &Map<String, Value>, key: &str, default: f32) -> f32 {
     inputs
         .get(key)
@@ -301,31 +373,40 @@ fn f32_input(inputs: &Map<String, Value>, key: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
-fn u64_input(inputs: &Map<String, Value>, key: &str, default: u64) -> u64 {
-    inputs
-        .get(key)
-        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|x| x.max(0) as u64)))
-        .unwrap_or(default)
-}
-
-fn resolve_load_image(prompt: &Map<String, Value>, node_id: &str) -> Result<String, LowerError> {
-    let node = prompt
-        .get(node_id)
-        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {node_id}")))?;
-    match node_class(node) {
-        "LoadImage" => {
-            let inp = node_inputs(node)
-                .ok_or_else(|| LowerError::InvalidGraph(format!("LoadImage {node_id} missing inputs")))?;
-            let img = str_input(inp, "image", "");
-            if img.is_empty() {
-                return Err(LowerError::InvalidGraph(format!(
-                    "LoadImage {node_id} has empty image"
-                )));
+fn resolve_load_image(prompt: &Map<String, Value>, start_id: &str) -> Result<String, LowerError> {
+    let mut cur = start_id.to_string();
+    for _ in 0..8 {
+        let node = prompt
+            .get(&cur)
+            .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {cur}")))?;
+        let cls = node_class(node);
+        let inp = node_inputs(node)
+            .ok_or_else(|| LowerError::InvalidGraph(format!("{cls} {cur} missing inputs")))?;
+        match cls {
+            "LoadImage" | "LoadImageMask" => {
+                let img = str_input(inp, "image", "");
+                if img.is_empty() {
+                    return Err(LowerError::InvalidGraph(format!(
+                        "{cls} {cur} has empty image"
+                    )));
+                }
+                return Ok(img);
             }
-            Ok(img)
+            "ImageScaleToTotalPixels"
+            | "ImageScale"
+            | "ImageScaleBy"
+            | "ResizeImageMaskNode"
+            | "Reroute" => {
+                cur = link_target(inp, "image")
+                    .or_else(|| link_target(inp, "input"))
+                    .ok_or_else(|| {
+                        LowerError::InvalidGraph(format!("{cls} {cur} missing image link"))
+                    })?;
+            }
+            other => return Err(LowerError::UnsupportedNode(other.to_string())),
         }
-        other => Err(LowerError::UnsupportedNode(other.to_string())),
     }
+    Err(LowerError::InvalidGraph("image chain exceeded depth 8".into()))
 }
 
 struct ConditioningInfo {
@@ -337,6 +418,7 @@ struct ConditioningInfo {
 fn resolve_conditioning(
     prompt: &Map<String, Value>,
     node_id: &str,
+    slot_hint: u64,
 ) -> Result<ConditioningInfo, LowerError> {
     let node = prompt
         .get(node_id)
@@ -346,7 +428,7 @@ fn resolve_conditioning(
         .ok_or_else(|| LowerError::InvalidGraph(format!("node {node_id} missing inputs")))?;
     match cls {
         "TextEncodeQwenImageEditPlus" | "TextEncodeQwenImageEdit" => {
-            let text = str_input(inp, "prompt", "");
+            let text = resolve_str_input(prompt, inp, "prompt", "");
             let mut refs = Vec::new();
             for key in ["image1", "image2", "image3", "image"] {
                 if let Some(img_id) = link_target(inp, key) {
@@ -360,10 +442,21 @@ fn resolve_conditioning(
             })
         }
         "CLIPTextEncode" => Ok(ConditioningInfo {
-            text: str_input(inp, "text", ""),
+            text: resolve_str_input(prompt, inp, "text", ""),
             refs: Vec::new(),
             is_qwen_edit: false,
         }),
+        "FluxGuidance" => {
+            let cond_id = link_target(inp, "conditioning")
+                .ok_or_else(|| LowerError::InvalidGraph("FluxGuidance missing conditioning link".into()))?;
+            resolve_conditioning(prompt, &cond_id, 0)
+        }
+        "WanImageToVideo" => {
+            let key = if slot_hint == 1 { "negative" } else { "positive" };
+            let cond_id = link_target(inp, key)
+                .ok_or_else(|| LowerError::InvalidGraph(format!("WanImageToVideo missing {key} link")))?;
+            resolve_conditioning(prompt, &cond_id, 0)
+        }
         "ConditioningZeroOut" => Ok(ConditioningInfo {
             text: String::new(),
             refs: Vec::new(),
@@ -448,13 +541,19 @@ fn map_model_name(raw_name: &str, is_edit: bool, is_video: bool) -> String {
 
 /// Lower a ComfyUI API workflow JSON into a native `runbare` image/video job.
 pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob, LowerError> {
-    // 1. Find terminal SaveImage / PreviewImage / SaveVideo / VHS_VideoCombine node
+    // 1. Find terminal SaveImage / SaveImageAdvanced / PreviewImage / ImageCompare / PreviewAny / SaveVideo / VHS_VideoCombine node
     let (save_id, save_node) = prompt
         .iter()
         .find(|(_, v)| {
             matches!(
                 node_class(v),
-                "SaveImage" | "PreviewImage" | "SaveVideo" | "VHS_VideoCombine"
+                "SaveImage"
+                    | "SaveImageAdvanced"
+                    | "PreviewImage"
+                    | "ImageCompare"
+                    | "PreviewAny"
+                    | "SaveVideo"
+                    | "VHS_VideoCombine"
             )
         })
         .ok_or_else(|| {
@@ -464,11 +563,13 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
     let mut is_video = matches!(save_cls, "SaveVideo" | "VHS_VideoCombine");
     let save_inp = node_inputs(save_node)
         .ok_or_else(|| LowerError::InvalidGraph("Save node missing inputs".into()))?;
-    let filename_prefix = str_input(save_inp, "filename_prefix", "ComfyUI");
+    let filename_prefix = resolve_str_input(prompt, save_inp, "filename_prefix", "ComfyUI");
 
     // 2. Follow images/video -> (optional CreateVideo) -> VAEDecode -> samples -> KSampler
     let mut upstream_id = link_target(save_inp, "images")
         .or_else(|| link_target(save_inp, "video"))
+        .or_else(|| link_target(save_inp, "image_a"))
+        .or_else(|| link_target(save_inp, "source"))
         .ok_or_else(|| LowerError::InvalidGraph("Save node missing images/video link".into()))?;
     if let Some(u) = prompt.get(&upstream_id) {
         if node_class(u) == "CreateVideo" {
@@ -499,13 +600,18 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
     let ks_inp = node_inputs(ks_node)
         .ok_or_else(|| LowerError::InvalidGraph("KSampler missing inputs".into()))?;
 
-    // 3. Sampler params
-    let steps = u64_input(ks_inp, "steps", 20) as u32;
-    let cfg_scale = f32_input(ks_inp, "cfg", 4.0);
-    let seed = u64_input(ks_inp, "seed", u64_input(ks_inp, "noise_seed", 0));
-    let sampler = str_input(ks_inp, "sampler_name", "euler");
-    let scheduler = str_input(ks_inp, "scheduler", "simple");
-    let denoise = f32_input(ks_inp, "denoise", 1.0);
+    // 3. Sampler params (supports linked PrimitiveInt/PrimitiveFloat/PrimitiveString)
+    let steps = resolve_u64_input(prompt, ks_inp, "steps", 20) as u32;
+    let cfg_scale = resolve_f32_input(prompt, ks_inp, "cfg", 4.0);
+    let seed = resolve_u64_input(
+        prompt,
+        ks_inp,
+        "seed",
+        resolve_u64_input(prompt, ks_inp, "noise_seed", 0),
+    );
+    let sampler = resolve_str_input(prompt, ks_inp, "sampler_name", "euler");
+    let scheduler = resolve_str_input(prompt, ks_inp, "scheduler", "simple");
+    let denoise = resolve_f32_input(prompt, ks_inp, "denoise", 1.0);
 
     // 4. Model chain
     let model_id = link_target(ks_inp, "model")
@@ -515,9 +621,21 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
     // 5. Positive & negative conditioning
     let pos_id = link_target(ks_inp, "positive")
         .ok_or_else(|| LowerError::InvalidGraph("KSampler missing positive link".into()))?;
-    let pos_cond = resolve_conditioning(prompt, &pos_id)?;
+    let pos_slot = ks_inp
+        .get("positive")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(1))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let pos_cond = resolve_conditioning(prompt, &pos_id, pos_slot)?;
     let neg_cond = if let Some(neg_id) = link_target(ks_inp, "negative") {
-        resolve_conditioning(prompt, &neg_id)?
+        let neg_slot = ks_inp
+            .get("negative")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(1))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        resolve_conditioning(prompt, &neg_id, neg_slot)?
     } else {
         ConditioningInfo {
             text: String::new(),
@@ -542,14 +660,14 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
     let mut ref_filenames = pos_cond.refs;
     match lat_cls {
         "EmptySD3LatentImage" | "EmptyLatentImage" => {
-            width = u64_input(lat_inp, "width", 1024) as u32;
-            height = u64_input(lat_inp, "height", 1024) as u32;
+            width = resolve_u64_input(prompt, lat_inp, "width", 1024) as u32;
+            height = resolve_u64_input(prompt, lat_inp, "height", 1024) as u32;
         }
         "WanImageToVideo" | "EmptyHunyuanLatentVideo" => {
             is_video = true;
-            width = u64_input(lat_inp, "width", 832) as u32;
-            height = u64_input(lat_inp, "height", 480) as u32;
-            num_frames = u64_input(lat_inp, "length", 81) as u32;
+            width = resolve_u64_input(prompt, lat_inp, "width", 832) as u32;
+            height = resolve_u64_input(prompt, lat_inp, "height", 480) as u32;
+            num_frames = resolve_u64_input(prompt, lat_inp, "length", 81) as u32;
             if let Some(img_id) = link_target(lat_inp, "start_image") {
                 let img_name = resolve_load_image(prompt, &img_id)?;
                 if ref_filenames.is_empty() {
@@ -1377,29 +1495,57 @@ async fn get_models_folder(
 }
 
 fn supported_object_info() -> Value {
-    json!({
-        "UNETLoader": { "category": "advanced/loaders", "output": ["MODEL"] },
-        "CLIPLoader": { "category": "advanced/loaders", "output": ["CLIP"] },
-        "VAELoader": { "category": "loaders", "output": ["VAE"] },
-        "CheckpointLoaderSimple": { "category": "loaders", "output": ["MODEL", "CLIP", "VAE"] },
-        "LoraLoader": { "category": "loaders", "output": ["MODEL", "CLIP"] },
-        "LoraLoaderModelOnly": { "category": "loaders", "output": ["MODEL"] },
-        "ModelSamplingAuraFlow": { "category": "advanced/model", "output": ["MODEL"] },
-        "ModelSamplingSD3": { "category": "advanced/model", "output": ["MODEL"] },
-        "CFGNorm": { "category": "advanced/guidance", "output": ["MODEL"] },
-        "LoadImage": { "category": "image", "output": ["IMAGE", "MASK"] },
-        "TextEncodeQwenImageEdit": { "category": "model/conditioning/qwen image", "output": ["CONDITIONING"] },
-        "TextEncodeQwenImageEditPlus": { "category": "model/conditioning/qwen image", "output": ["CONDITIONING"] },
-        "CLIPTextEncode": { "category": "conditioning", "output": ["CONDITIONING"] },
-        "EmptyLatentImage": { "category": "latent", "output": ["LATENT"] },
-        "EmptySD3LatentImage": { "category": "latent/sd3", "output": ["LATENT"] },
-        "VAEEncode": { "category": "latent", "output": ["LATENT"] },
-        "KSampler": { "category": "sampling", "output": ["LATENT"] },
-        "KSamplerAdvanced": { "category": "sampling", "output": ["LATENT"] },
-        "VAEDecode": { "category": "latent", "output": ["IMAGE"] },
-        "SaveImage": { "category": "image", "output": [] },
-        "PreviewImage": { "category": "image", "output": [] }
-    })
+    const NODES: &[(&str, &str, &[&str])] = &[
+        ("UNETLoader", "advanced/loaders", &["MODEL"]),
+        ("CLIPLoader", "advanced/loaders", &["CLIP"]),
+        ("DualCLIPLoader", "advanced/loaders", &["CLIP"]),
+        ("CLIPVisionLoader", "loaders", &["CLIP_VISION"]),
+        ("CLIPVisionEncode", "conditioning", &["CLIP_VISION_OUTPUT"]),
+        ("VAELoader", "loaders", &["VAE"]),
+        ("CheckpointLoaderSimple", "loaders", &["MODEL", "CLIP", "VAE"]),
+        ("LoraLoader", "loaders", &["MODEL", "CLIP"]),
+        ("LoraLoaderModelOnly", "loaders", &["MODEL"]),
+        ("ModelSamplingAuraFlow", "advanced/model", &["MODEL"]),
+        ("ModelSamplingSD3", "advanced/model", &["MODEL"]),
+        ("ModelSamplingFlux", "advanced/model", &["MODEL"]),
+        ("FluxGuidance", "conditioning/flux", &["CONDITIONING"]),
+        ("CFGNorm", "advanced/guidance", &["MODEL"]),
+        ("LoadImage", "image", &["IMAGE", "MASK"]),
+        ("ImageScaleToTotalPixels", "image/upscaling", &["IMAGE"]),
+        ("ImageScale", "image/upscaling", &["IMAGE"]),
+        ("ResizeImageMaskNode", "image/upscaling", &["IMAGE"]),
+        ("TextEncodeQwenImageEdit", "model/conditioning/qwen image", &["CONDITIONING"]),
+        ("TextEncodeQwenImageEditPlus", "model/conditioning/qwen image", &["CONDITIONING"]),
+        ("CLIPTextEncode", "conditioning", &["CONDITIONING"]),
+        ("EmptyLatentImage", "latent", &["LATENT"]),
+        ("EmptySD3LatentImage", "latent/sd3", &["LATENT"]),
+        ("WanImageToVideo", "conditioning/video_models", &["CONDITIONING", "CONDITIONING", "LATENT"]),
+        ("EmptyHunyuanLatentVideo", "latent/video", &["LATENT"]),
+        ("VAEEncode", "latent", &["LATENT"]),
+        ("KSampler", "sampling", &["LATENT"]),
+        ("KSamplerAdvanced", "sampling", &["LATENT"]),
+        ("VAEDecode", "latent", &["IMAGE"]),
+        ("CreateVideo", "image/video", &["VIDEO"]),
+        ("SaveImage", "image", &[]),
+        ("SaveImageAdvanced", "image", &[]),
+        ("PreviewImage", "image", &[]),
+        ("ImageCompare", "image", &[]),
+        ("PreviewAny", "utils", &[]),
+        ("SaveVideo", "image/video", &[]),
+        ("VHS_VideoCombine", "Video Helper Suite", &["VHS_FILENAMES"]),
+        ("PrimitiveStringMultiline", "utils/primitive", &["STRING"]),
+        ("PrimitiveInt", "utils/primitive", &["INT"]),
+        ("PrimitiveFloat", "utils/primitive", &["FLOAT"]),
+        ("PrimitiveBoolean", "utils/primitive", &["BOOLEAN"]),
+    ];
+    let mut map = Map::with_capacity(NODES.len());
+    for &(name, cat, outs) in NODES {
+        map.insert(
+            name.to_string(),
+            json!({ "category": cat, "output": outs }),
+        );
+    }
+    Value::Object(map)
 }
 
 async fn get_object_info_all() -> Json<Value> {
@@ -1714,5 +1860,34 @@ mod tests {
         assert!(s.contains("name=\"image\"; filename=\"test.png\""));
         assert!(s.contains("PNGDATA"));
         assert!(s.ends_with("--b123--\r\n"));
+    }
+
+    #[test]
+    fn lowers_template_with_primitives_image_scale_and_save_advanced() {
+        let wf: Value = json!({
+            "p_prompt": { "class_type": "PrimitiveStringMultiline", "inputs": { "value": "cinematic neon alley" } },
+            "p_steps":  { "class_type": "PrimitiveInt", "inputs": { "value": 30 } },
+            "p_w":      { "class_type": "PrimitiveInt", "inputs": { "value": 1664 } },
+            "p_h":      { "class_type": "PrimitiveInt", "inputs": { "value": 928 } },
+            "unet":     { "class_type": "UNETLoader", "inputs": { "unet_name": "qwen_image_edit_2511_fp8mixed.safetensors" } },
+            "img":      { "class_type": "LoadImage", "inputs": { "image": "hero.png" } },
+            "scaled":   { "class_type": "ImageScaleToTotalPixels", "inputs": { "image": ["img", 0], "megapixels": 1.0 } },
+            "pos":      { "class_type": "TextEncodeQwenImageEditPlus", "inputs": { "prompt": ["p_prompt", 0], "image1": ["scaled", 0] } },
+            "neg":      { "class_type": "ConditioningZeroOut", "inputs": {} },
+            "lat":      { "class_type": "EmptySD3LatentImage", "inputs": { "width": ["p_w", 0], "height": ["p_h", 0] } },
+            "ks":       { "class_type": "KSampler", "inputs": {
+                "model": ["unet", 0], "positive": ["pos", 0], "negative": ["neg", 0],
+                "latent_image": ["lat", 0], "seed": 7, "steps": ["p_steps", 0], "cfg": 4.0,
+                "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0
+            }},
+            "dec":      { "class_type": "VAEDecode", "inputs": { "samples": ["ks", 0] } },
+            "save":     { "class_type": "SaveImageAdvanced", "inputs": { "images": ["dec", 0], "filename_prefix": "shot" } }
+        });
+        let job = lower_comfy_graph(wf.as_object().unwrap()).expect("should lower template with glue nodes");
+        assert_eq!(job.prompt, "cinematic neon alley");
+        assert_eq!(job.steps, 30);
+        assert_eq!(job.width, 1664);
+        assert_eq!(job.height, 928);
+        assert_eq!(job.ref_filenames, vec!["hero.png"]);
     }
 }
