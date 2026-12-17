@@ -402,6 +402,29 @@ impl ServiceManager {
             .map(|s| (s.spec.name.clone(), format!("http://{}", s.spec.listen)))
     }
 
+    /// Return `(name, base_url)` for a managed scale-to-zero ComfyUI service
+    /// (`kind == "comfyui"` or `name == "comfyui"`), used as the automatic
+    /// long-tail fallback by `comfy_proxy`.
+    pub fn comfy_compat_upstream(&self) -> Option<(String, String)> {
+        self.services
+            .iter()
+            .find(|s| {
+                s.spec.kind.eq_ignore_ascii_case("comfyui")
+                    || s.spec.name.eq_ignore_ascii_case("comfyui")
+            })
+            .map(|s| (s.spec.name.clone(), format!("http://{}", s.spec.listen)))
+    }
+
+    /// Stop a specific managed service by name (e.g., evict fallback ComfyUI
+    /// before booting a native GPU shim to guarantee zero OOMs).
+    pub async fn stop_service(&self, name: &str, reason: &str) {
+        for svc in self.services.iter() {
+            if svc.spec.name.eq_ignore_ascii_case(name) {
+                svc.stop(reason).await;
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub async fn stop_all(&self) {
         for svc in self.services.iter() {

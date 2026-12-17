@@ -68,6 +68,8 @@ pub struct LoweredImageJob {
     pub save_node_id: String,
     pub filename_prefix: String,
     pub is_edit: bool,
+    pub is_video: bool,
+    pub num_frames: u32,
     pub model: String,
     pub prompt: String,
     pub negative_prompt: String,
@@ -83,7 +85,7 @@ pub struct LoweredImageJob {
     pub cfg_norm_strength: Option<f32>,
     pub lora: Option<String>,
     pub lora_strength: Option<f32>,
-    /// Input filenames under `input_dir` (1..3 references for edit / img2img).
+    /// Input filenames under `input_dir` (1..3 references for edit / img2img / I2V).
     pub ref_filenames: Vec<String>,
 }
 
@@ -117,6 +119,36 @@ impl ComfyState {
             comfy_worker_loop(worker_state).await;
         });
         state
+    }
+
+    /// Resolve the fallback ComfyUI base URL: explicit `--comfy-fallback` first,
+    /// otherwise the managed scale-to-zero `comfyui` service in `ServiceManager`.
+    fn resolve_fallback(&self) -> Option<(Option<String>, String)> {
+        if let Some(ref url) = self.fallback_url {
+            return Some((None, url.clone()));
+        }
+        self.proxy
+            .services
+            .comfy_compat_upstream()
+            .map(|(name, url)| (Some(name), url))
+    }
+
+    /// Stop all native `bared` VMs before waking fallback ComfyUI to prevent OOMs.
+    async fn evict_native_vms(&self) {
+        let vms = self.proxy.supervisor.list().await;
+        for vm in vms {
+            let _ = self.proxy.supervisor.stop(&vm.id).await;
+        }
+    }
+
+    /// Stop managed fallback ComfyUI before booting a native `bared` shim to prevent OOMs.
+    async fn evict_fallback_comfy(&self) {
+        if let Some((name, _)) = self.proxy.services.comfy_compat_upstream() {
+            self.proxy
+                .services
+                .stop_service(&name, "preempted_by_native_comfy_job")
+                .await;
+        }
     }
 
     fn emit_ws(&self, event_type: &str, data: Value) {
@@ -343,9 +375,11 @@ fn resolve_model_chain(
     Err(LowerError::InvalidGraph("model chain exceeded depth 16".into()))
 }
 
-fn map_model_name(raw_name: &str, is_edit: bool) -> String {
+fn map_model_name(raw_name: &str, is_edit: bool, is_video: bool) -> String {
     let lower = raw_name.to_ascii_lowercase();
-    if lower.contains("qwen") && (lower.contains("edit") || is_edit) {
+    if is_video || lower.contains("wan") {
+        "wan2.1-i2v-14b-turbo:latest".to_string()
+    } else if lower.contains("qwen") && (lower.contains("edit") || is_edit) {
         "qwen-image-edit:latest".to_string()
     } else if lower.contains("qwen") {
         "qwen-image:latest".to_string()
@@ -358,23 +392,42 @@ fn map_model_name(raw_name: &str, is_edit: bool) -> String {
     }
 }
 
-/// Lower a ComfyUI API workflow JSON into a native `runbare` image generation/edit job.
+/// Lower a ComfyUI API workflow JSON into a native `runbare` image/video job.
 pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob, LowerError> {
-    // 1. Find terminal SaveImage or PreviewImage node
+    // 1. Find terminal SaveImage / PreviewImage / SaveVideo / VHS_VideoCombine node
     let (save_id, save_node) = prompt
         .iter()
-        .find(|(_, v)| matches!(node_class(v), "SaveImage" | "PreviewImage"))
-        .ok_or_else(|| LowerError::UnsupportedNode("no SaveImage/PreviewImage terminal node".into()))?;
+        .find(|(_, v)| {
+            matches!(
+                node_class(v),
+                "SaveImage" | "PreviewImage" | "SaveVideo" | "VHS_VideoCombine"
+            )
+        })
+        .ok_or_else(|| {
+            LowerError::UnsupportedNode("no SaveImage/PreviewImage/SaveVideo terminal node".into())
+        })?;
+    let save_cls = node_class(save_node);
+    let mut is_video = matches!(save_cls, "SaveVideo" | "VHS_VideoCombine");
     let save_inp = node_inputs(save_node)
-        .ok_or_else(|| LowerError::InvalidGraph("SaveImage missing inputs".into()))?;
+        .ok_or_else(|| LowerError::InvalidGraph("Save node missing inputs".into()))?;
     let filename_prefix = str_input(save_inp, "filename_prefix", "ComfyUI");
 
-    // 2. Follow images -> VAEDecode -> samples -> KSampler
-    let dec_id = link_target(save_inp, "images")
-        .ok_or_else(|| LowerError::InvalidGraph("SaveImage missing images link".into()))?;
+    // 2. Follow images/video -> (optional CreateVideo) -> VAEDecode -> samples -> KSampler
+    let mut upstream_id = link_target(save_inp, "images")
+        .or_else(|| link_target(save_inp, "video"))
+        .ok_or_else(|| LowerError::InvalidGraph("Save node missing images/video link".into()))?;
+    if let Some(u) = prompt.get(&upstream_id) {
+        if node_class(u) == "CreateVideo" {
+            is_video = true;
+            if let Some(ci) = node_inputs(u) {
+                upstream_id = link_target(ci, "images")
+                    .ok_or_else(|| LowerError::InvalidGraph("CreateVideo missing images link".into()))?;
+            }
+        }
+    }
     let dec_node = prompt
-        .get(&dec_id)
-        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {dec_id}")))?;
+        .get(&upstream_id)
+        .ok_or_else(|| LowerError::InvalidGraph(format!("missing node {upstream_id}")))?;
     if node_class(dec_node) != "VAEDecode" {
         return Err(LowerError::UnsupportedNode(node_class(dec_node).to_string()));
     }
@@ -419,7 +472,7 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
         }
     };
 
-    // 6. Latent image (EmptySD3LatentImage / EmptyLatentImage OR VAEEncode(LoadImage) for img2img)
+    // 6. Latent image (EmptySD3LatentImage / EmptyLatentImage / VAEEncode / WanImageToVideo / EmptyHunyuanLatentVideo)
     let lat_id = link_target(ks_inp, "latent_image")
         .ok_or_else(|| LowerError::InvalidGraph("KSampler missing latent_image link".into()))?;
     let lat_node = prompt
@@ -431,11 +484,24 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
 
     let mut width = 1024u32;
     let mut height = 1024u32;
+    let mut num_frames = 1u32;
     let mut ref_filenames = pos_cond.refs;
     match lat_cls {
         "EmptySD3LatentImage" | "EmptyLatentImage" => {
             width = u64_input(lat_inp, "width", 1024) as u32;
             height = u64_input(lat_inp, "height", 1024) as u32;
+        }
+        "WanImageToVideo" | "EmptyHunyuanLatentVideo" => {
+            is_video = true;
+            width = u64_input(lat_inp, "width", 832) as u32;
+            height = u64_input(lat_inp, "height", 480) as u32;
+            num_frames = u64_input(lat_inp, "length", 81) as u32;
+            if let Some(img_id) = link_target(lat_inp, "start_image") {
+                let img_name = resolve_load_image(prompt, &img_id)?;
+                if ref_filenames.is_empty() {
+                    ref_filenames.push(img_name);
+                }
+            }
         }
         "VAEEncode" => {
             let img_id = link_target(lat_inp, "pixels")
@@ -450,13 +516,15 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
         other => return Err(LowerError::UnsupportedNode(other.to_string())),
     }
 
-    let is_edit = pos_cond.is_qwen_edit || !ref_filenames.is_empty();
-    let model = map_model_name(&model_chain.raw_name, is_edit);
+    let is_edit = !is_video && (pos_cond.is_qwen_edit || !ref_filenames.is_empty());
+    let model = map_model_name(&model_chain.raw_name, is_edit, is_video);
 
     Ok(LoweredImageJob {
         save_node_id: save_id.clone(),
         filename_prefix,
         is_edit,
+        is_video,
+        num_frames,
         model,
         prompt: pos_cond.text,
         negative_prompt: neg_cond.text,
@@ -587,6 +655,8 @@ async fn execute_lowered_job(
     state: &ComfyState,
     job: &QueuedPrompt,
 ) -> Result<(String, Value), String> {
+    // Evict managed fallback ComfyUI before booting a native GPU shim (zero OOM guarantee)
+    state.evict_fallback_comfy().await;
     let j = &job.lowered;
     let resolved_model = resolve_model_for_proxy(&state.proxy, &j.model, false).await;
     let vm = ensure_vm_running(&state.proxy, &resolved_model)
@@ -605,7 +675,9 @@ async fn execute_lowered_job(
         b64_refs.push(base64::engine::general_purpose::STANDARD.encode(&bytes));
     }
 
-    let endpoint_path = if j.is_edit {
+    let endpoint_path = if j.is_video {
+        "/v1/videos"
+    } else if j.is_edit {
         "/v1/images/edits"
     } else {
         "/v1/images/generations"
@@ -623,8 +695,16 @@ async fn execute_lowered_job(
         "shift": j.shift,
         "denoise": j.denoise,
     });
-    if !b64_refs.is_empty() {
+    if j.is_video {
+        payload["num_frames"] = json!(j.num_frames);
+        if let Some(first) = b64_refs.first() {
+            payload["image"] = json!(first);
+        }
+    } else if !b64_refs.is_empty() {
         payload["images"] = json!(b64_refs);
+    }
+    if let Some(cn) = j.cfg_norm_strength {
+        payload["cfg_norm"] = json!(cn);
     }
     if let Some(ref lora) = j.lora {
         payload["lora"] = json!(lora);
@@ -705,8 +785,9 @@ async fn post_prompt(State(state): State<ComfyState>, Json(req): Json<PromptRequ
                 .into_response()
         }
         Err(LowerError::UnsupportedNode(reason)) => {
-            if let Some(ref fb) = state.fallback_url {
-                info!(reason = %reason, fallback = %fb, "proxying long-tail ComfyUI workflow to fallback");
+            if let Some((svc_name, fb)) = state.resolve_fallback() {
+                info!(reason = %reason, service = ?svc_name, fallback = %fb, "evicting native VMs and proxying long-tail ComfyUI workflow to scale-to-zero fallback");
+                state.evict_native_vms().await;
                 let url = format!("{}/prompt", fb.trim_end_matches('/'));
                 let body = json!({
                     "prompt": req.prompt,
@@ -820,7 +901,7 @@ async fn get_history_one(
     if let Some(entry) = state.inner.history.lock().await.get(&prompt_id).cloned() {
         return Json(json!({ prompt_id: entry })).into_response();
     }
-    if let Some(ref fb) = state.fallback_url {
+    if let Some((_, fb)) = state.resolve_fallback() {
         let url = format!("{}/history/{prompt_id}", fb.trim_end_matches('/'));
         if let Ok(r) = state.proxy.http.get(&url).send().await {
             let st = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
@@ -978,7 +1059,31 @@ async fn view_file(State(state): State<ComfyState>, Query(q): Query<ViewQuery>) 
             };
             (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
         }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => {
+            if let Some((_, fb)) = state.resolve_fallback() {
+                let url = format!(
+                    "{}/view?filename={}&subfolder={}&type={}",
+                    fb.trim_end_matches('/'),
+                    q.filename,
+                    q.subfolder,
+                    q.folder_type
+                );
+                if let Ok(r) = state.proxy.http.get(&url).send().await {
+                    if r.status().is_success() {
+                        let ct = r
+                            .headers()
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("application/octet-stream")
+                            .to_string();
+                        if let Ok(b) = r.bytes().await {
+                            return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], b).into_response();
+                        }
+                    }
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
     }
 }
 
@@ -1226,6 +1331,33 @@ mod tests {
         assert_eq!(job.lora.as_deref(), Some("film_style.safetensors"));
         assert_eq!(job.lora_strength, Some(0.75));
         assert_eq!(job.ref_filenames, vec!["base.png"]);
+    }
+
+    #[test]
+    fn lowers_wan_i2v_video_workflow() {
+        let wf: Value = json!({
+            "unet": { "class_type": "UNETLoader", "inputs": { "unet_name": "wan2.1_i2v_14b_fp8.safetensors" } },
+            "img":  { "class_type": "LoadImage", "inputs": { "image": "first_frame.png" } },
+            "i2v":  { "class_type": "WanImageToVideo", "inputs": { "width": 832, "height": 480, "length": 81, "start_image": ["img", 0] } },
+            "pos":  { "class_type": "CLIPTextEncode", "inputs": { "text": "slow pan across desert canyon" } },
+            "neg":  { "class_type": "CLIPTextEncode", "inputs": { "text": "flicker, blur" } },
+            "ks":   { "class_type": "KSampler", "inputs": {
+                "model": ["unet", 0], "positive": ["pos", 0], "negative": ["neg", 0],
+                "latent_image": ["i2v", 0], "seed": 99, "steps": 8, "cfg": 1.0,
+                "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0
+            }},
+            "dec":  { "class_type": "VAEDecode", "inputs": { "samples": ["ks", 0] } },
+            "save": { "class_type": "SaveVideo", "inputs": { "images": ["dec", 0], "filename_prefix": "shot01" } }
+        });
+
+        let job = lower_comfy_graph(wf.as_object().unwrap()).expect("should lower Wan I2V");
+        assert!(job.is_video);
+        assert!(!job.is_edit);
+        assert_eq!(job.model, "wan2.1-i2v-14b-turbo:latest");
+        assert_eq!(job.width, 832);
+        assert_eq!(job.height, 480);
+        assert_eq!(job.num_frames, 81);
+        assert_eq!(job.ref_filenames, vec!["first_frame.png"]);
     }
 
     #[test]
