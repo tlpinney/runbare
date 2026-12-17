@@ -1,5 +1,6 @@
 mod anthropic;
 mod audio_proxy;
+mod comfy_proxy;
 mod dashboard;
 mod engine_ipc;
 mod metrics;
@@ -79,6 +80,18 @@ struct Args {
     /// Optional extra address for drop-in Ollama compatibility (e.g. `0.0.0.0:11434`, or BARE_OLLAMA_LISTEN env)
     #[arg(long, default_value = "")]
     ollama_listen: String,
+
+    /// Optional comma-separated addresses for drop-in ComfyUI compatibility (e.g. `127.0.0.1:8188`, or BARE_COMFY_LISTEN env)
+    #[arg(long, default_value = "")]
+    comfy_listen: String,
+
+    /// Optional fallback ComfyUI HTTP endpoint for long-tail custom Python nodes (e.g. `http://127.0.0.1:18188`)
+    #[arg(long, default_value = "")]
+    comfy_fallback: String,
+
+    /// Data directory for ComfyUI input/output/temp assets (default: <data-dir>/comfy)
+    #[arg(long)]
+    comfy_dir: Option<PathBuf>,
 
     /// Default shim binary path (e.g. ~/.local/libexec/runbare/bare-shim-hvf or bare-shim-kvm)
     #[arg(long)]
@@ -333,7 +346,20 @@ pub async fn run_with_router(
     } else {
         Some(ollama_listen_raw)
     };
-    if openai_listen.is_some() || ollama_listen.is_some() {
+    let comfy_listen_raw = if !args.comfy_listen.trim().is_empty() {
+        args.comfy_listen.trim().to_string()
+    } else {
+        std::env::var("BARE_COMFY_LISTEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let comfy_listen = if comfy_listen_raw.is_empty() {
+        None
+    } else {
+        Some(comfy_listen_raw)
+    };
+    if openai_listen.is_some() || ollama_listen.is_some() || comfy_listen.is_some() {
         let proxy_state = ProxyState {
             store: Arc::clone(&store),
             supervisor: Arc::clone(&supervisor),
@@ -346,21 +372,28 @@ pub async fn run_with_router(
             boot_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             video_jobs: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         };
-        if let Some(addr) = openai_listen {
+        if let Some(addrs) = openai_listen {
             let mut proxy_app = openai_router(proxy_state.clone());
             if let Some(custom) = customize {
                 proxy_app = custom(proxy_app);
             }
-            let tcp = TcpListener::bind(&addr).await?;
-            info!(%addr, "bared OpenAI proxy listening");
-            tokio::spawn(async move {
-                if let Err(e) = axum::serve(tcp, proxy_app).await {
-                    tracing::error!(error = %e, "OpenAI proxy exited");
+            for raw in addrs.split(',') {
+                let addr = raw.trim();
+                if addr.is_empty() {
+                    continue;
                 }
-            });
+                let tcp = TcpListener::bind(addr).await?;
+                info!(%addr, "bared OpenAI proxy listening");
+                let app_clone = proxy_app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(tcp, app_clone).await {
+                        tracing::error!(error = %e, "OpenAI proxy exited");
+                    }
+                });
+            }
         }
         if let Some(addr) = ollama_listen {
-            let ollama_app = openai_router(proxy_state);
+            let ollama_app = openai_router(proxy_state.clone());
             let tcp = TcpListener::bind(&addr).await?;
             info!(%addr, "bared Ollama-compatible listener active");
             tokio::spawn(async move {
@@ -368,6 +401,32 @@ pub async fn run_with_router(
                     tracing::error!(error = %e, "Ollama listener exited");
                 }
             });
+        }
+        if let Some(addrs) = comfy_listen {
+            let comfy_dir = args.comfy_dir.unwrap_or_else(|| data_dir.join("comfy"));
+            let fallback = if !args.comfy_fallback.trim().is_empty() {
+                Some(args.comfy_fallback.trim().to_string())
+            } else {
+                std::env::var("BARE_COMFY_FALLBACK")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let comfy_state = comfy_proxy::ComfyState::new(proxy_state, comfy_dir, fallback);
+            let comfy_app = comfy_proxy::comfy_router(comfy_state);
+            for raw in addrs.split(',') {
+                let addr = raw.trim();
+                if addr.is_empty() {
+                    continue;
+                }
+                let tcp = TcpListener::bind(addr).await?;
+                info!(%addr, "bared ComfyUI-compatible listener active");
+                let app_clone = comfy_app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(tcp, app_clone).await {
+                        tracing::error!(error = %e, "ComfyUI listener exited");
+                    }
+                });
+            }
         }
     }
 
