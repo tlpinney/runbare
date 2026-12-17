@@ -47,6 +47,7 @@ pub struct ComfyState {
 pub struct ComfyRuntime {
     pub next_number: AtomicU64,
     pub interrupt_flag: AtomicBool,
+    pub fallback_ws_active: AtomicBool,
     pub queue_running: Mutex<Option<QueuedPrompt>>,
     pub queue_pending: Mutex<VecDeque<QueuedPrompt>>,
     pub history: Mutex<HashMap<String, Value>>,
@@ -107,6 +108,7 @@ impl ComfyState {
             inner: Arc::new(ComfyRuntime {
                 next_number: AtomicU64::new(1),
                 interrupt_flag: AtomicBool::new(false),
+                fallback_ws_active: AtomicBool::new(false),
                 queue_running: Mutex::new(None),
                 queue_pending: Mutex::new(VecDeque::new()),
                 history: Mutex::new(HashMap::new()),
@@ -131,6 +133,58 @@ impl ComfyState {
             .services
             .comfy_compat_upstream()
             .map(|(name, url)| (Some(name), url))
+    }
+
+    /// Resolve fallback URL only when it will NOT cold-boot a sleeping
+    /// scale-to-zero service (used by passive `/queue`, `/history`, `/prompt` polls).
+    async fn resolve_active_fallback(&self) -> Option<String> {
+        let (svc_name, url) = self.resolve_fallback()?;
+        if let Some(name) = svc_name {
+            if !self.proxy.services.is_service_running(&name).await {
+                return None;
+            }
+        }
+        Some(url)
+    }
+
+    /// Ensure a background WebSocket relay is streaming progress/status events from
+    /// fallback ComfyUI into `self.inner.ws_tx` so clients connected to `bared`'s
+    /// `/ws` receive live fallback execution events transparently.
+    fn ensure_fallback_ws_relay(&self, fb_base: String, client_id: String) {
+        if self
+            .inner
+            .fallback_ws_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let ws_url = http_to_ws_url(&fb_base, &client_id);
+            match tokio_tungstenite::connect_async(&ws_url).await {
+                Ok((mut ws_stream, _)) => {
+                    info!(url = %ws_url, "fallback ComfyUI WS relay connected");
+                    while let Some(msg) = ws_stream.next().await {
+                        match msg {
+                            Ok(tokio_tungstenite::tungstenite::Message::Text(txt)) => {
+                                let _ = state.inner.ws_tx.send(txt.to_string());
+                            }
+                            Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => break,
+                            Err(e) => {
+                                warn!(error = %e, "fallback ComfyUI WS relay closed");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(url = %ws_url, error = %e, "failed to connect fallback ComfyUI WS relay");
+                }
+            }
+            state.inner.fallback_ws_active.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Stop all native `bared` VMs before waking fallback ComfyUI to prevent OOMs.
@@ -714,7 +768,49 @@ async fn execute_lowered_job(
     }
 
     let url = format!("{}{}", vm.endpoint, endpoint_path);
+    let total_steps = j.steps.max(1);
+    state.emit_ws(
+        "progress",
+        json!({
+            "value": 0,
+            "max": total_steps,
+            "prompt_id": job.prompt_id,
+            "node": job.lowered.save_node_id
+        }),
+    );
+    let progress_stop = Arc::new(AtomicBool::new(false));
+    let progress_stop_bg = Arc::clone(&progress_stop);
+    let progress_state = state.clone();
+    let progress_pid = job.prompt_id.clone();
+    let progress_node = job.lowered.save_node_id.clone();
+    let progress_task = tokio::spawn(async move {
+        let mut step: u32 = 0;
+        let max_tick = total_steps.saturating_sub(1).max(1);
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+        ticker.tick().await;
+        while !progress_stop_bg.load(Ordering::Relaxed) {
+            ticker.tick().await;
+            if progress_stop_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            if step < max_tick {
+                step += 1;
+                progress_state.emit_ws(
+                    "progress",
+                    json!({
+                        "value": step,
+                        "max": total_steps,
+                        "prompt_id": progress_pid,
+                        "node": progress_node
+                    }),
+                );
+            }
+        }
+    });
+
     let resp = state.proxy.http.post(&url).json(&payload).send().await;
+    progress_stop.store(true, Ordering::Relaxed);
+    progress_task.abort();
     state.proxy.metrics.on_request_end(&vm.id, None);
     let resp = resp.map_err(|e| format!("upstream shim error: {e}"))?;
     if !resp.status().is_success() {
@@ -722,6 +818,15 @@ async fn execute_lowered_job(
         let txt = resp.text().await.unwrap_or_default();
         return Err(format!("upstream shim returned {st}: {txt}"));
     }
+    state.emit_ws(
+        "progress",
+        json!({
+            "value": total_steps,
+            "max": total_steps,
+            "prompt_id": job.prompt_id,
+            "node": job.lowered.save_node_id
+        }),
+    );
     let body: Value = resp
         .json()
         .await
@@ -788,15 +893,21 @@ async fn post_prompt(State(state): State<ComfyState>, Json(req): Json<PromptRequ
             if let Some((svc_name, fb)) = state.resolve_fallback() {
                 info!(reason = %reason, service = ?svc_name, fallback = %fb, "evicting native VMs and proxying long-tail ComfyUI workflow to scale-to-zero fallback");
                 state.evict_native_vms().await;
+                let client_id = req.client_id.unwrap_or_default();
+                // Sync any locally uploaded input images referenced by this prompt to fallback ComfyUI
+                sync_inputs_to_fallback(&state, &fb, &req.prompt).await;
                 let url = format!("{}/prompt", fb.trim_end_matches('/'));
                 let body = json!({
                     "prompt": req.prompt,
-                    "client_id": req.client_id.unwrap_or_default()
+                    "client_id": client_id
                 });
                 return match state.proxy.http.post(&url).json(&body).send().await {
                     Ok(r) => {
                         let st = StatusCode::from_u16(r.status().as_u16())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
+                        if st.is_success() {
+                            state.ensure_fallback_ws_relay(fb, client_id);
+                        }
                         let txt = r.text().await.unwrap_or_default();
                         (st, [(header::CONTENT_TYPE, "application/json")], txt).into_response()
                     }
@@ -833,7 +944,23 @@ async fn post_prompt(State(state): State<ComfyState>, Json(req): Json<PromptRequ
 async fn get_prompt_status(State(state): State<ComfyState>) -> Json<Value> {
     let running = state.inner.queue_running.lock().await.is_some() as usize;
     let pending = state.inner.queue_pending.lock().await.len();
-    Json(json!({ "exec_info": { "queue_remaining": running + pending } }))
+    let mut total = running + pending;
+    if let Some(fb) = state.resolve_active_fallback().await {
+        let url = format!("{}/prompt", fb.trim_end_matches('/'));
+        if let Ok(Ok(r)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.proxy.http.get(&url).send(),
+        )
+        .await
+        {
+            if let Ok(v) = r.json::<Value>().await {
+                if let Some(fb_rem) = v["exec_info"]["queue_remaining"].as_u64() {
+                    total += fb_rem as usize;
+                }
+            }
+        }
+    }
+    Json(json!({ "exec_info": { "queue_remaining": total } }))
 }
 
 fn format_queue_item(job: &QueuedPrompt) -> Value {
@@ -847,7 +974,7 @@ fn format_queue_item(job: &QueuedPrompt) -> Value {
 }
 
 async fn get_queue(State(state): State<ComfyState>) -> Json<Value> {
-    let running: Vec<Value> = state
+    let mut running: Vec<Value> = state
         .inner
         .queue_running
         .lock()
@@ -855,7 +982,7 @@ async fn get_queue(State(state): State<ComfyState>) -> Json<Value> {
         .iter()
         .map(format_queue_item)
         .collect();
-    let pending: Vec<Value> = state
+    let mut pending: Vec<Value> = state
         .inner
         .queue_pending
         .lock()
@@ -863,6 +990,24 @@ async fn get_queue(State(state): State<ComfyState>) -> Json<Value> {
         .iter()
         .map(format_queue_item)
         .collect();
+    if let Some(fb) = state.resolve_active_fallback().await {
+        let url = format!("{}/queue", fb.trim_end_matches('/'));
+        if let Ok(Ok(r)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.proxy.http.get(&url).send(),
+        )
+        .await
+        {
+            if let Ok(v) = r.json::<Value>().await {
+                if let Some(arr) = v["queue_running"].as_array() {
+                    running.extend(arr.iter().cloned());
+                }
+                if let Some(arr) = v["queue_pending"].as_array() {
+                    pending.extend(arr.iter().cloned());
+                }
+            }
+        }
+    }
     Json(json!({ "queue_running": running, "queue_pending": pending }))
 }
 
@@ -888,10 +1033,30 @@ async fn post_queue(State(state): State<ComfyState>, Json(req): Json<QueuePost>)
 }
 
 async fn get_history_all(State(state): State<ComfyState>) -> Json<Value> {
-    let hist = state.inner.history.lock().await;
-    Json(Value::Object(
-        hist.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-    ))
+    let mut merged: Map<String, Value> = state
+        .inner
+        .history
+        .lock()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(fb) = state.resolve_active_fallback().await {
+        let url = format!("{}/history", fb.trim_end_matches('/'));
+        if let Ok(Ok(r)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.proxy.http.get(&url).send(),
+        )
+        .await
+        {
+            if let Ok(Value::Object(fb_map)) = r.json::<Value>().await {
+                for (k, v) in fb_map {
+                    merged.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+    Json(Value::Object(merged))
 }
 
 async fn get_history_one(
@@ -901,9 +1066,14 @@ async fn get_history_one(
     if let Some(entry) = state.inner.history.lock().await.get(&prompt_id).cloned() {
         return Json(json!({ prompt_id: entry })).into_response();
     }
-    if let Some((_, fb)) = state.resolve_fallback() {
+    if let Some(fb) = state.resolve_active_fallback().await {
         let url = format!("{}/history/{prompt_id}", fb.trim_end_matches('/'));
-        if let Ok(r) = state.proxy.http.get(&url).send().await {
+        if let Ok(Ok(r)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.proxy.http.get(&url).send(),
+        )
+        .await
+        {
             let st = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
             let txt = r.text().await.unwrap_or_else(|_| "{}".into());
             return (st, [(header::CONTENT_TYPE, "application/json")], txt).into_response();
@@ -1089,6 +1259,14 @@ async fn view_file(State(state): State<ComfyState>, Query(q): Query<ViewQuery>) 
 
 async fn post_interrupt(State(state): State<ComfyState>) -> StatusCode {
     state.inner.interrupt_flag.store(true, Ordering::SeqCst);
+    if let Some(fb) = state.resolve_active_fallback().await {
+        let url = format!("{}/interrupt", fb.trim_end_matches('/'));
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.proxy.http.post(&url).send(),
+        )
+        .await;
+    }
     StatusCode::OK
 }
 
@@ -1106,6 +1284,18 @@ async fn post_free(State(state): State<ComfyState>, Json(req): Json<FreePost>) -
         for vm in vms {
             let _ = state.proxy.supervisor.stop(&vm.id).await;
         }
+        if let Some(fb) = state.resolve_active_fallback().await {
+            let url = format!("{}/free", fb.trim_end_matches('/'));
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                state.proxy.http.post(&url).json(&json!({
+                    "unload_models": req.unload_models,
+                    "free_memory": req.free_memory
+                })).send(),
+            )
+            .await;
+        }
+        state.evict_fallback_comfy().await;
     }
     StatusCode::OK
 }
@@ -1259,6 +1449,125 @@ fn sanitize_filename_prefix(prefix: &str) -> String {
     }
 }
 
+/// Convert an HTTP(S) fallback base URL into a WebSocket `/ws?clientId=...` URL.
+fn http_to_ws_url(base: &str, client_id: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        format!("ws://{trimmed}")
+    };
+    if client_id.is_empty() {
+        format!("{ws_base}/ws")
+    } else {
+        format!("{ws_base}/ws?clientId={client_id}")
+    }
+}
+
+/// Extract unique relative image paths referenced by `LoadImage` / `LoadImageMask` /
+/// `VHS_LoadImage*` nodes in a ComfyUI prompt graph.
+fn collect_referenced_input_images(prompt: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for node in prompt.values() {
+        let cls = node_class(node);
+        let is_img_loader = matches!(
+            cls,
+            "LoadImage" | "LoadImageMask" | "VHS_LoadImagePath" | "LoadImageOutput"
+        ) || cls.starts_with("LoadImage");
+        if !is_img_loader {
+            continue;
+        }
+        if let Some(inp) = node_inputs(node) {
+            if let Some(img) = inp.get("image").and_then(|v| v.as_str()) {
+                let img = img.trim();
+                if !img.is_empty() && !out.iter().any(|x| x == img) {
+                    out.push(img.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build a `multipart/form-data` body for ComfyUI `POST /upload/image`.
+fn build_multipart_image_upload(
+    boundary: &str,
+    filename: &str,
+    subfolder: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n"
+        )
+        .as_bytes(),
+    );
+    if !subfolder.is_empty() {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"subfolder\"\r\n\r\n{subfolder}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Upload any locally staged input images referenced by `prompt` to fallback ComfyUI
+/// before forwarding the workflow, so `--comfy-dir/input` doesn't need to be shared on disk.
+async fn sync_inputs_to_fallback(state: &ComfyState, fb: &str, prompt: &Map<String, Value>) {
+    let refs = collect_referenced_input_images(prompt);
+    if refs.is_empty() {
+        return;
+    }
+    let upload_url = format!("{}/upload/image", fb.trim_end_matches('/'));
+    for rel in refs {
+        let Some(local_path) = safe_join(&state.input_dir, &rel) else {
+            continue;
+        };
+        let Ok(bytes) = tokio::fs::read(&local_path).await else {
+            continue;
+        };
+        let (subfolder, filename) = match rel.rsplit_once('/') {
+            Some((sf, f)) => (sf, f),
+            None => ("", rel.as_str()),
+        };
+        let boundary = format!("runbare-boundary-{}", Uuid::new_v4().simple());
+        let body = build_multipart_image_upload(&boundary, filename, subfolder, &bytes);
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        match state
+            .proxy
+            .http
+            .post(&upload_url)
+            .header(header::CONTENT_TYPE, ct)
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                info!(file = %rel, "synced input image to fallback ComfyUI");
+            }
+            Ok(r) => {
+                warn!(file = %rel, status = %r.status(), "fallback ComfyUI /upload/image returned non-2xx");
+            }
+            Err(e) => {
+                warn!(file = %rel, error = %e, "failed syncing input image to fallback ComfyUI");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,5 +1680,39 @@ mod tests {
             err,
             LowerError::UnsupportedNode("SomeObscureCustomPythonNode".into())
         );
+    }
+
+    #[test]
+    fn collects_referenced_input_images_and_converts_ws_url() {
+        let wf: Value = json!({
+            "1": { "class_type": "LoadImage", "inputs": { "image": "ref1.png" } },
+            "2": { "class_type": "LoadImageMask", "inputs": { "image": "sub/mask.png" } },
+            "3": { "class_type": "LoadImage", "inputs": { "image": "ref1.png" } },
+            "4": { "class_type": "CLIPTextEncode", "inputs": { "text": "hello" } }
+        });
+        let refs = collect_referenced_input_images(wf.as_object().unwrap());
+        assert_eq!(refs.len(), 2);
+        assert!(refs.contains(&"ref1.png".to_string()));
+        assert!(refs.contains(&"sub/mask.png".to_string()));
+
+        assert_eq!(
+            http_to_ws_url("http://127.0.0.1:8188/", "abc"),
+            "ws://127.0.0.1:8188/ws?clientId=abc"
+        );
+        assert_eq!(
+            http_to_ws_url("https://comfy.local", ""),
+            "wss://comfy.local/ws"
+        );
+    }
+
+    #[test]
+    fn builds_valid_multipart_upload() {
+        let payload = build_multipart_image_upload("b123", "test.png", "shots", b"PNGDATA");
+        let s = String::from_utf8_lossy(&payload);
+        assert!(s.contains("name=\"overwrite\"\r\n\r\ntrue"));
+        assert!(s.contains("name=\"subfolder\"\r\n\r\nshots"));
+        assert!(s.contains("name=\"image\"; filename=\"test.png\""));
+        assert!(s.contains("PNGDATA"));
+        assert!(s.ends_with("--b123--\r\n"));
     }
 }

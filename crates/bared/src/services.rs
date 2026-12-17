@@ -425,6 +425,17 @@ impl ServiceManager {
         }
     }
 
+    /// Return true if the named managed service currently has a live process
+    /// (without waking it if it is scaled to zero).
+    pub async fn is_service_running(&self, name: &str) -> bool {
+        for svc in self.services.iter() {
+            if svc.spec.name.eq_ignore_ascii_case(name) {
+                return svc.is_alive().await.is_some();
+            }
+        }
+        false
+    }
+
     #[allow(dead_code)]
     pub async fn stop_all(&self) {
         for svc in self.services.iter() {
