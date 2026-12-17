@@ -20,7 +20,7 @@ categories = ["command-line-utilities", "science"]
 
 [workspace.dependencies]
 anyhow = "1"
-axum = { version = "0.8", features = ["json"] }
+axum = { version = "0.8", features = ["json", "ws"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -40,6 +40,7 @@ tempfile = "3"
 thiserror = "2"
 multer = "3"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
