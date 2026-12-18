@@ -7,6 +7,7 @@ mod metrics;
 mod ollama;
 mod otlp;
 mod proxy;
+mod realtime;
 mod scheduler;
 mod services;
 mod supervisor;
