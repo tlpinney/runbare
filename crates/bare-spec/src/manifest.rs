@@ -5,6 +5,19 @@ pub mod media_types {
     pub const OCI_IMAGE_INDEX: &str = "application/vnd.oci.image.index.v1+json";
     pub const OCI_IMAGE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
+    // Open Engine Interface (OEI v1) vendor-neutral media types
+    pub const OEI_CONFIG: &str = "application/vnd.oei.config.v1+json";
+    pub const OEI_ENGINE_BIN: &str = "application/vnd.oei.engine.v1+bin";
+    pub const OEI_KERNEL_RAW: &str = "application/vnd.oei.kernel.v1+raw";
+    pub const OEI_WEIGHTS_GGUF: &str = "application/vnd.oei.weights.gguf.v1";
+    pub const OEI_WEIGHTS_SAFETENSORS: &str = "application/vnd.oei.weights.safetensors.v1";
+    pub const OEI_WEIGHTS_PACKED: &str = "application/vnd.oei.weights.packed.v1+raw";
+    pub const OEI_TOKENIZER: &str = "application/vnd.oei.tokenizer.v1+raw";
+    pub const OEI_SPECULATOR: &str = "application/vnd.oei.speculator.v1+raw";
+    pub const OEI_HARNESS: &str = "application/vnd.oei.harness.v1+json";
+    pub const OEI_SIDECAR: &str = "application/vnd.oei.sidecar.v1+raw";
+
+    // Legacy runbare media types (retained for backward compatibility)
     pub const RUNBARE_CONFIG: &str = "application/vnd.runbare.config.v1+json";
     pub const RUNBARE_KERNEL_RAW: &str = "application/vnd.runbare.kernel.v1+raw";
     pub const RUNBARE_WEIGHTS_GGUF: &str = "application/vnd.runbare.weights.gguf.v1";
@@ -17,6 +30,13 @@ pub mod media_types {
 }
 
 pub mod annotations {
+    // OEI v1 vendor-neutral annotations
+    pub const OEI_ROLE: &str = "org.openengine.role";
+    pub const OEI_ABI: &str = "org.openengine.abi";
+    pub const OEI_WEIGHTS_FORMAT: &str = "org.openengine.weights.format";
+    pub const OEI_WEIGHTS_SHARD: &str = "org.openengine.weights.shard";
+
+    // Legacy runbare annotations
     pub const ROLE: &str = "dev.runbare.role";
     pub const ARCH: &str = "dev.runbare.arch";
     pub const HYPERVISOR: &str = "dev.runbare.hypervisor";
@@ -25,11 +45,14 @@ pub mod annotations {
 }
 
 pub mod roles {
+    pub const ENGINE: &str = "engine";
     pub const KERNEL: &str = "kernel";
     pub const WEIGHTS: &str = "weights";
     pub const SPECULATOR: &str = "speculator";
     pub const PLE: &str = "ple";
     pub const TOKENIZER: &str = "tokenizer";
+    pub const HARNESS: &str = "harness";
+    pub const SIDECAR: &str = "sidecar";
 }
 
 /// Content-addressable OCI descriptor.
@@ -47,7 +70,10 @@ pub struct Descriptor {
 
 impl Descriptor {
     pub fn role(&self) -> Option<&str> {
-        self.annotations.get(annotations::ROLE).map(|s| s.as_str())
+        self.annotations
+            .get(annotations::OEI_ROLE)
+            .or_else(|| self.annotations.get(annotations::ROLE))
+            .map(|s| s.as_str())
     }
 
     pub fn filename(&self) -> Option<&str> {

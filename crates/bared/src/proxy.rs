@@ -79,6 +79,7 @@ pub fn openai_router(state: ProxyState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(crate::audio_proxy::MAX_UPLOAD_BYTES)),
         )
         .route("/v1/audio/speech", post(audio_speech))
+        .route("/v1/realtime", get(crate::realtime::realtime_ws))
         // Ollama drop-in API compatibility (`/api/*`)
         .route("/api/tags", get(ollama::tags))
         .route("/api/ps", get(ollama::ps))

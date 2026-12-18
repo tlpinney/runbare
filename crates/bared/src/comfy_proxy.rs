@@ -86,6 +86,10 @@ pub struct LoweredImageJob {
     pub cfg_norm_strength: Option<f32>,
     pub lora: Option<String>,
     pub lora_strength: Option<f32>,
+    /// Whether the negative conditioning node also had reference images attached.
+    pub neg_use_refs: bool,
+    /// Whether the negative conditioning node was `ConditioningZeroOut`.
+    pub neg_zero_out: bool,
     /// Input filenames under `input_dir` (1..3 references for edit / img2img / I2V).
     pub ref_filenames: Vec<String>,
 }
@@ -409,10 +413,119 @@ fn resolve_load_image(prompt: &Map<String, Value>, start_id: &str) -> Result<Str
     Err(LowerError::InvalidGraph("image chain exceeded depth 8".into()))
 }
 
+/// Walk upstream from a pixel input (e.g. `VAEEncode.pixels`) looking for an explicit
+/// `ImageScale` / `ResizeImageMaskNode` target size. Returns `None` when the chain goes
+/// directly to `LoadImage` (in which case `execute_lowered_job` reads the actual file size).
+fn resolve_image_scale_dims(prompt: &Map<String, Value>, start_id: &str) -> Option<(u32, u32)> {
+    let mut cur = start_id.to_string();
+    for _ in 0..8 {
+        let node = prompt.get(&cur)?;
+        let cls = node_class(node);
+        let inp = node_inputs(node)?;
+        match cls {
+            "ImageScale" | "ResizeImageMaskNode" => {
+                let w = resolve_u64_input(prompt, inp, "width", 0) as u32;
+                let h = resolve_u64_input(prompt, inp, "height", 0) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+                cur = link_target(inp, "image").or_else(|| link_target(inp, "input"))?;
+            }
+            "ImageScaleToTotalPixels" | "ImageScaleBy" | "Reroute" => {
+                cur = link_target(inp, "image").or_else(|| link_target(inp, "input"))?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Parse pixel dimensions `(width, height)` from raw PNG, JPEG, or WebP bytes without
+/// external image-decoding dependencies.
+fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte BE width + 4-byte BE height
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // JPEG: SOI (FF D8), scan segments until SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+
+    // WebP: RIFF <size> WEBP <VP8X | VP8L | VP8 >
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" => {
+                let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                return Some((w, h));
+            }
+            b"VP8L" if bytes[20] == 0x2F => {
+                let b0 = bytes[21] as u32;
+                let b1 = bytes[22] as u32;
+                let b2 = bytes[23] as u32;
+                let b3 = bytes[24] as u32;
+                let w = 1 + (b0 | ((b1 & 0x3F) << 8));
+                let h = 1 + (((b1 & 0xC0) >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
+                return Some((w, h));
+            }
+            b"VP8 " if bytes[23] == 0x9D && bytes[24] == 0x01 && bytes[25] == 0x2A => {
+                let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
 struct ConditioningInfo {
     text: String,
     refs: Vec<String>,
     is_qwen_edit: bool,
+    is_zero_out: bool,
 }
 
 fn resolve_conditioning(
@@ -439,12 +552,14 @@ fn resolve_conditioning(
                 text,
                 refs,
                 is_qwen_edit: true,
+                is_zero_out: false,
             })
         }
         "CLIPTextEncode" => Ok(ConditioningInfo {
             text: resolve_str_input(prompt, inp, "text", ""),
             refs: Vec::new(),
             is_qwen_edit: false,
+            is_zero_out: false,
         }),
         "FluxGuidance" => {
             let cond_id = link_target(inp, "conditioning")
@@ -461,6 +576,7 @@ fn resolve_conditioning(
             text: String::new(),
             refs: Vec::new(),
             is_qwen_edit: false,
+            is_zero_out: true,
         }),
         other => Err(LowerError::UnsupportedNode(other.to_string())),
     }
@@ -641,6 +757,7 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
             text: String::new(),
             refs: Vec::new(),
             is_qwen_edit: false,
+            is_zero_out: false,
         }
     };
 
@@ -654,8 +771,8 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
     let lat_inp = node_inputs(lat_node)
         .ok_or_else(|| LowerError::InvalidGraph("latent node missing inputs".into()))?;
 
-    let mut width = 1024u32;
-    let mut height = 1024u32;
+    let width: u32;
+    let height: u32;
     let mut num_frames = 1u32;
     let mut ref_filenames = pos_cond.refs;
     match lat_cls {
@@ -679,6 +796,14 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
             let img_id = link_target(lat_inp, "pixels")
                 .ok_or_else(|| LowerError::InvalidGraph("VAEEncode missing pixels link".into()))?;
             let img_name = resolve_load_image(prompt, &img_id)?;
+            if let Some((w, h)) = resolve_image_scale_dims(prompt, &img_id) {
+                width = w;
+                height = h;
+            } else {
+                // Inherit actual pixel dimensions from the encoded input image at execution time.
+                width = 0;
+                height = 0;
+            }
             if ref_filenames.is_empty() {
                 ref_filenames.push(img_name);
             } else if ref_filenames[0] != img_name {
@@ -712,6 +837,8 @@ pub fn lower_comfy_graph(prompt: &Map<String, Value>) -> Result<LoweredImageJob,
         cfg_norm_strength: model_chain.cfg_norm_strength,
         lora: model_chain.lora,
         lora_strength: model_chain.lora_strength,
+        neg_use_refs: !neg_cond.refs.is_empty(),
+        neg_zero_out: neg_cond.is_zero_out,
         ref_filenames,
     })
 }
@@ -754,14 +881,32 @@ async fn comfy_worker_loop(state: ComfyState) {
 
         match result {
             Ok((filename, usage)) => {
-                let outputs = json!({
-                    job.lowered.save_node_id.clone(): {
+                let node_output = if job.lowered.is_video {
+                    json!({
+                        "gifs": [{
+                            "filename": filename,
+                            "subfolder": "",
+                            "type": "output",
+                            "format": "video/mp4"
+                        }],
+                        "videos": [{
+                            "filename": filename,
+                            "subfolder": "",
+                            "type": "output",
+                            "format": "video/mp4"
+                        }]
+                    })
+                } else {
+                    json!({
                         "images": [{
                             "filename": filename,
                             "subfolder": "",
                             "type": "output"
                         }]
-                    }
+                    })
+                };
+                let outputs = json!({
+                    job.lowered.save_node_id.clone(): node_output
                 });
                 let hist_entry = json!({
                     "prompt": [job.number, job.prompt_id, job.prompt, { "client_id": job.client_id }, [job.lowered.save_node_id]],
@@ -783,7 +928,7 @@ async fn comfy_worker_loop(state: ComfyState) {
                     "executed",
                     json!({
                         "node": job.lowered.save_node_id,
-                        "output": { "images": [{ "filename": filename, "subfolder": "", "type": "output" }] },
+                        "output": node_output,
                         "prompt_id": job.prompt_id
                     }),
                 );
@@ -838,14 +983,26 @@ async fn execute_lowered_job(
 
     // Load & base64-encode reference images from input_dir
     let mut b64_refs = Vec::with_capacity(j.ref_filenames.len());
-    for fname in &j.ref_filenames {
+    let mut first_ref_dims: Option<(u32, u32)> = None;
+    for (idx, fname) in j.ref_filenames.iter().enumerate() {
         let path = safe_join(&state.input_dir, fname)
             .ok_or_else(|| format!("invalid reference image path: {fname}"))?;
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|e| format!("failed to read input image {}: {e}", path.display()))?;
+        if idx == 0 {
+            first_ref_dims = parse_image_dimensions(&bytes);
+        }
         b64_refs.push(base64::engine::general_purpose::STANDARD.encode(&bytes));
     }
+
+    let (out_width, out_height) = if j.width > 0 && j.height > 0 {
+        (j.width, j.height)
+    } else if let Some((w, h)) = first_ref_dims {
+        (w, h)
+    } else {
+        (1024, 1024)
+    };
 
     let endpoint_path = if j.is_video {
         "/v1/videos"
@@ -858,7 +1015,7 @@ async fn execute_lowered_job(
         "model": resolved_model,
         "prompt": j.prompt,
         "negative_prompt": j.negative_prompt,
-        "size": format!("{}x{}", j.width, j.height),
+        "size": format!("{out_width}x{out_height}"),
         "steps": j.steps,
         "cfg_scale": j.cfg_scale,
         "seed": j.seed,
@@ -868,12 +1025,18 @@ async fn execute_lowered_job(
         "denoise": j.denoise,
     });
     if j.is_video {
+        payload["frames"] = json!(j.num_frames);
         payload["num_frames"] = json!(j.num_frames);
         if let Some(first) = b64_refs.first() {
+            payload["input_reference"] = json!(first);
             payload["image"] = json!(first);
         }
     } else if !b64_refs.is_empty() {
         payload["images"] = json!(b64_refs);
+        payload["neg_use_refs"] = json!(j.neg_use_refs);
+        if j.neg_zero_out {
+            payload["neg_zero_out"] = json!(true);
+        }
     }
     if let Some(cn) = j.cfg_norm_strength {
         payload["cfg_norm"] = json!(cn);
@@ -929,13 +1092,92 @@ async fn execute_lowered_job(
     let resp = state.proxy.http.post(&url).json(&payload).send().await;
     progress_stop.store(true, Ordering::Relaxed);
     progress_task.abort();
-    state.proxy.metrics.on_request_end(&vm.id, None);
-    let resp = resp.map_err(|e| format!("upstream shim error: {e}"))?;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            state.proxy.metrics.on_request_end(&vm.id, None);
+            return Err(format!("upstream shim error: {e}"));
+        }
+    };
     if !resp.status().is_success() {
         let st = resp.status();
         let txt = resp.text().await.unwrap_or_default();
+        state.proxy.metrics.on_request_end(&vm.id, None);
         return Err(format!("upstream shim returned {st}: {txt}"));
     }
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            state.proxy.metrics.on_request_end(&vm.id, None);
+            return Err(format!("invalid JSON from upstream shim: {e}"));
+        }
+    };
+
+    if j.is_video {
+        // OpenAI /v1/videos async job flow: poll GET /v1/videos/{id}, then download /content MP4
+        let vid_id = match body["id"].as_str() {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => {
+                state.proxy.metrics.on_request_end(&vm.id, None);
+                return Err("upstream /v1/videos response missing job id".to_string());
+            }
+        };
+        let status_url = format!("{}/v1/videos/{}", vm.endpoint.trim_end_matches('/'), vid_id);
+        let final_meta = loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let sr = match state.proxy.http.get(&status_url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    state.proxy.metrics.on_request_end(&vm.id, None);
+                    return Err(format!("failed polling video job {vid_id}: {e}"));
+                }
+            };
+            let meta: Value = sr.json().await.unwrap_or_else(|_| json!({}));
+            if let Some(pct) = meta["progress"].as_u64() {
+                state.emit_ws(
+                    "progress",
+                    json!({
+                        "value": pct.min(100),
+                        "max": 100,
+                        "prompt_id": job.prompt_id,
+                        "node": job.lowered.save_node_id
+                    }),
+                );
+            }
+            match meta["status"].as_str().unwrap_or("") {
+                "completed" => break meta,
+                "failed" => {
+                    state.proxy.metrics.on_request_end(&vm.id, None);
+                    let msg = meta["error"]["message"]
+                        .as_str()
+                        .unwrap_or("video generation failed");
+                    return Err(format!("video job {vid_id} failed: {msg}"));
+                }
+                _ => {}
+            }
+        };
+        let content_url = format!("{}/v1/videos/{}/content", vm.endpoint.trim_end_matches('/'), vid_id);
+        let cr = state.proxy.http.get(&content_url).send().await;
+        state.proxy.metrics.on_request_end(&vm.id, None);
+        let cr = cr.map_err(|e| format!("failed downloading video {vid_id}: {e}"))?;
+        if !cr.status().is_success() {
+            return Err(format!("video content download returned {}", cr.status()));
+        }
+        let mp4_bytes = cr
+            .bytes()
+            .await
+            .map_err(|e| format!("failed reading video bytes: {e}"))?;
+        let prefix = sanitize_filename_prefix(&j.filename_prefix);
+        let out_name = format!("{prefix}_{:05}_.mp4", job.number);
+        let out_path = state.output_dir.join(&out_name);
+        tokio::fs::write(&out_path, &mp4_bytes)
+            .await
+            .map_err(|e| format!("failed to write output MP4: {e}"))?;
+        info!(prompt_id = %job.prompt_id, file = %out_name, bytes = mp4_bytes.len(), "comfy native video job completed");
+        return Ok((out_name, final_meta));
+    }
+
+    state.proxy.metrics.on_request_end(&vm.id, None);
     state.emit_ws(
         "progress",
         json!({
@@ -945,10 +1187,6 @@ async fn execute_lowered_job(
             "node": job.lowered.save_node_id
         }),
     );
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid JSON from upstream shim: {e}"))?;
     let b64 = body["data"][0]["b64_json"]
         .as_str()
         .ok_or_else(|| "upstream response missing data[0].b64_json".to_string())?;
@@ -1758,6 +1996,8 @@ mod tests {
         assert!((job.denoise - 1.0).abs() < 1e-5);
         assert_eq!(job.seed, 7034);
         assert_eq!(job.cfg_norm_strength, Some(1.0));
+        assert!(job.neg_use_refs);
+        assert!(!job.neg_zero_out);
         assert_eq!(job.ref_filenames, vec!["plate.png", "char_a.png", "char_b.png"]);
         assert_eq!(job.negative_prompt, "photorealistic, watermark");
     }
@@ -1783,9 +2023,67 @@ mod tests {
         let job = lower_comfy_graph(wf.as_object().unwrap()).expect("should lower");
         assert!(job.is_edit);
         assert!((job.denoise - 0.6).abs() < 1e-5);
+        assert_eq!(job.width, 0);
+        assert_eq!(job.height, 0);
         assert_eq!(job.lora.as_deref(), Some("film_style.safetensors"));
         assert_eq!(job.lora_strength, Some(0.75));
         assert_eq!(job.ref_filenames, vec!["base.png"]);
+    }
+
+    #[test]
+    fn lowers_vae_encode_with_image_scale_preserves_dimensions() {
+        let wf: Value = json!({
+            "unet":  { "class_type": "UNETLoader", "inputs": { "unet_name": "qwen_image_edit_2511_fp8mixed.safetensors" } },
+            "img":   { "class_type": "LoadImage", "inputs": { "image": "still.png" } },
+            "scale": { "class_type": "ImageScale", "inputs": { "image": ["img", 0], "width": 1664, "height": 928 } },
+            "enc":   { "class_type": "VAEEncode", "inputs": { "pixels": ["scale", 0] } },
+            "pos":   { "class_type": "TextEncodeQwenImageEditPlus", "inputs": { "prompt": "relight dusk", "image1": ["scale", 0] } },
+            "neg":   { "class_type": "TextEncodeQwenImageEditPlus", "inputs": { "prompt": "blurry", "image1": ["scale", 0] } },
+            "ks":    { "class_type": "KSampler", "inputs": {
+                "model": ["unet", 0], "positive": ["pos", 0], "negative": ["neg", 0],
+                "latent_image": ["enc", 0], "seed": 7027, "steps": 40, "cfg": 4.0,
+                "sampler_name": "euler", "scheduler": "simple", "denoise": 0.6
+            }},
+            "dec":   { "class_type": "VAEDecode", "inputs": { "samples": ["ks", 0] } },
+            "save":  { "class_type": "SaveImage", "inputs": { "images": ["dec", 0], "filename_prefix": "still" } }
+        });
+
+        let job = lower_comfy_graph(wf.as_object().unwrap()).expect("should lower");
+        assert!(job.is_edit);
+        assert_eq!(job.width, 1664);
+        assert_eq!(job.height, 928);
+        assert!((job.denoise - 0.6).abs() < 1e-5);
+        assert_eq!(job.ref_filenames, vec!["still.png"]);
+    }
+
+    #[test]
+    fn parses_png_jpeg_and_webp_dimensions() {
+        // Minimal PNG header (1664x928)
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1664u32.to_be_bytes());
+        png.extend_from_slice(&928u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&png), Some((1664, 928)));
+
+        // Minimal JPEG SOI + SOF0 header (1664x928)
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        jpg.extend_from_slice(&928u16.to_be_bytes());
+        jpg.extend_from_slice(&1664u16.to_be_bytes());
+        jpg.extend_from_slice(&[0u8; 10]);
+        assert_eq!(parse_image_dimensions(&jpg), Some((1664, 928)));
+
+        // Minimal WebP VP8X header (1664x928)
+        let mut webp = vec![0u8; 30];
+        webp[0..4].copy_from_slice(b"RIFF");
+        webp[8..12].copy_from_slice(b"WEBP");
+        webp[12..16].copy_from_slice(b"VP8X");
+        let wm1 = 1664u32 - 1;
+        let hm1 = 928u32 - 1;
+        webp[24..27].copy_from_slice(&wm1.to_le_bytes()[0..3]);
+        webp[27..30].copy_from_slice(&hm1.to_le_bytes()[0..3]);
+        assert_eq!(parse_image_dimensions(&webp), Some((1664, 928)));
     }
 
     #[test]
@@ -1888,6 +2186,8 @@ mod tests {
         assert_eq!(job.steps, 30);
         assert_eq!(job.width, 1664);
         assert_eq!(job.height, 928);
+        assert!(!job.neg_use_refs);
+        assert!(job.neg_zero_out);
         assert_eq!(job.ref_filenames, vec!["hero.png"]);
     }
 }
