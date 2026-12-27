@@ -79,6 +79,7 @@ pub fn openai_router(state: ProxyState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(crate::audio_proxy::MAX_UPLOAD_BYTES)),
         )
         .route("/v1/audio/speech", post(audio_speech))
+        .route("/v1/realtime", get(crate::realtime::realtime_ws))
         // Ollama drop-in API compatibility (`/api/*`)
         .route("/api/tags", get(ollama::tags))
         .route("/api/ps", get(ollama::ps))
@@ -134,7 +135,7 @@ async fn prometheus_metrics(State(state): State<ProxyState>) -> impl IntoRespons
 
 /// Resolve a user-supplied model name (alias, exact ref, unique substring match,
 /// or optional `claude-*` fallback to a running/pulled VM for Claude Code).
-pub(crate) async fn resolve_model_for_proxy(
+pub async fn resolve_model_for_proxy(
     state: &ProxyState,
     raw: &str,
     allow_claude_fallback: bool,
@@ -192,7 +193,7 @@ pub(crate) async fn resolve_model_for_proxy(
     trimmed.to_string()
 }
 
-pub(crate) async fn ensure_vm_running(
+pub async fn ensure_vm_running(
     state: &ProxyState,
     resolved_model: &str,
 ) -> Result<VmInstance, (StatusCode, String)> {
@@ -238,7 +239,9 @@ pub(crate) async fn ensure_vm_running(
     };
     match state.supervisor.run(&req).await {
         Ok(vm) => {
-            if let Err(e) = wait_for_tcp(&vm.endpoint, Duration::from_secs(30)).await {
+            if let Err(e) =
+                wait_for_shim_ready(&state.supervisor, &vm, shim_ready_timeout()).await
+            {
                 warn!(model = %resolved_model, error = %e, "shim did not become ready in time");
                 return Err((
                     StatusCode::BAD_GATEWAY,
@@ -310,8 +313,9 @@ fn mem_headroom_bytes() -> u64 {
         .unwrap_or(DEFAULT_MEM_HEADROOM_BYTES)
 }
 
-/// Estimate total weight bytes needed to load `reference`.
-/// Sums WEIGHTS + SPECULATOR + PLE manifest layers, and for small JSON-manifest
+/// Estimate total resident weight bytes needed to load `reference`.
+/// Sums WEIGHTS + SPECULATOR manifest layers (excluding NVMe-streamed PLE tables, which
+/// are read on-demand via `pread()` and do not reside in RAM/VRAM). For small JSON-manifest
 /// blobs (e.g. multi-file image/diffusion manifests pointing to external `.safetensors`),
 /// sums the on-disk file sizes of referenced weight paths (`mmdit`, `te`, `vae`, `weights`).
 pub(crate) fn estimate_model_mem_bytes(store: &Store, reference: &str) -> Option<u64> {
@@ -336,9 +340,6 @@ pub(crate) fn estimate_model_mem_bytes(store: &Store, reference: &str) -> Option
     }
     if let Some(s) = manifest.layer_by_role(roles::SPECULATOR) {
         total = total.saturating_add(s.size);
-    }
-    if let Some(p) = manifest.layer_by_role(roles::PLE) {
-        total = total.saturating_add(p.size);
     }
     Some(total)
 }
@@ -392,7 +393,17 @@ pub(crate) async fn ensure_memory_available(
         return Ok(());
     }
     let headroom = mem_headroom_bytes();
-    let required = weight_bytes.saturating_add(headroom);
+    // On discrete-GPU Linux x86_64 hosts (e.g., EC2 g6/g6e/p5 where host RAM and GPU VRAM
+    // are separate), shims stream weights directly into VRAM in small staging chunks, so
+    // host RAM only needs safety headroom (not full weight_bytes). Unified-memory hosts
+    // (macOS Apple Silicon, Linux aarch64 DGX Spark) still require weight_bytes + headroom.
+    let discrete_cuda_host = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && std::path::Path::new("/dev/nvidia0").exists();
+    let required = if discrete_cuda_host {
+        headroom
+    } else {
+        weight_bytes.saturating_add(headroom)
+    };
 
     let Some(mut avail) = read_available_mem_bytes() else {
         return Ok(());
@@ -1500,29 +1511,80 @@ where
     }
 }
 
-async fn wait_for_tcp(endpoint: &str, timeout: Duration) -> anyhow::Result<()> {
+fn shim_ready_timeout() -> Duration {
+    let secs = std::env::var("BARE_SHIM_READY_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(120);
+    Duration::from_secs(secs)
+}
+
+fn read_log_tail(path: &std::path::Path, max_lines: usize) -> String {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+async fn wait_for_shim_ready(
+    supervisor: &ShimSupervisor,
+    vm: &VmInstance,
+    timeout: Duration,
+) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    if let Some(sock_path) = endpoint.strip_prefix("unix://") {
-        loop {
-            if tokio::net::UnixStream::connect(sock_path).await.is_ok() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("timed out waiting for unix://{sock_path}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-    let addr = endpoint
-        .strip_prefix("http://")
-        .unwrap_or(endpoint)
-        .to_string();
+    let unix_sock = vm.endpoint.strip_prefix("unix://").map(str::to_string);
+    let tcp_addr = if unix_sock.is_none() {
+        Some(
+            vm.endpoint
+                .strip_prefix("http://")
+                .unwrap_or(&vm.endpoint)
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
     loop {
-        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+        let connected = if let Some(sock_path) = &unix_sock {
+            tokio::net::UnixStream::connect(sock_path).await.is_ok()
+        } else if let Some(addr) = &tcp_addr {
+            tokio::net::TcpStream::connect(addr).await.is_ok()
+        } else {
+            false
+        };
+        if connected {
             return Ok(());
         }
+        if !supervisor.is_running(&vm.id).await {
+            let tail = read_log_tail(&vm.log_path, 20);
+            if tail.is_empty() {
+                anyhow::bail!("shim process exited before listening on {}", vm.endpoint);
+            }
+            anyhow::bail!(
+                "shim process exited before listening on {}:\n{tail}",
+                vm.endpoint
+            );
+        }
         if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for {addr}");
+            let tail = read_log_tail(&vm.log_path, 20);
+            if tail.is_empty() {
+                anyhow::bail!(
+                    "timed out after {}s waiting for {}",
+                    timeout.as_secs(),
+                    vm.endpoint
+                );
+            }
+            anyhow::bail!(
+                "timed out after {}s waiting for {}:\n{tail}",
+                timeout.as_secs(),
+                vm.endpoint
+            );
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

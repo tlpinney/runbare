@@ -475,7 +475,7 @@ fn sample_host() -> HostStats {
 
 /// Read currently available host memory in bytes (`MemAvailable` on Linux,
 /// `total - used` on macOS). Returns `None` if host memory cannot be queried.
-pub(crate) fn read_available_mem_bytes() -> Option<u64> {
+pub fn read_available_mem_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
