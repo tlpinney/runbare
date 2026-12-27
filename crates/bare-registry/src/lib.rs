@@ -376,6 +376,7 @@ pub(crate) async fn download_url_to_cas(
         expected_size,
         progress,
         MIN_PARALLEL_BYTES,
+        parallel_chunk_bytes(),
     )
     .await
 }
@@ -391,6 +392,7 @@ async fn download_url_to_cas_with_threshold(
     expected_size: Option<u64>,
     progress: Option<&ProgressTx>,
     min_parallel_bytes: u64,
+    chunk_bytes: u64,
 ) -> Result<(String, u64, PathBuf)> {
     let concurrency = parallel_concurrency();
     if concurrency > 1
@@ -398,7 +400,7 @@ async fn download_url_to_cas_with_threshold(
         && target.accepts_ranges
         && target.total_size >= min_parallel_bytes
     {
-        return download_range_parallel_to_cas(
+        let done = download_range_parallel_to_cas(
             http,
             &target,
             auth_bearer,
@@ -407,9 +409,12 @@ async fn download_url_to_cas_with_threshold(
             label,
             progress,
             concurrency,
-            parallel_chunk_bytes(),
+            chunk_bytes,
         )
-        .await;
+        .await?;
+        if let Some(done) = done {
+            return Ok(done);
+        }
     }
 
     // Fallback: single-stream GET (handles small files or servers without Range support).
@@ -421,6 +426,121 @@ async fn download_url_to_cas_with_threshold(
     stream_response_to_cas(resp, store, expected_digest, label, expected_size, progress).await
 }
 
+/// Why a single `Range` request could not be used.
+enum RangeError {
+    /// The server does not honour ranges correctly; the whole file must be
+    /// fetched with a single plain GET instead.
+    Unsupported(String),
+    /// Transient failure; the chunk may be requested again.
+    Retry {
+        error: anyhow::Error,
+        wait: Option<Duration>,
+    },
+    Fatal(anyhow::Error),
+}
+
+/// Parse `Content-Range: bytes <start>-<end>/<total>`. An unknown total (`*`) is
+/// rejected because the file size could not be checked.
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (unit, rest) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.trim().split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
+}
+
+/// Fetch one inclusive byte range into `file`. Requires `206` with a matching
+/// `Content-Range`, and never writes outside the requested range.
+async fn fetch_range(
+    http: &Client,
+    url: &Url,
+    bearer: Option<&str>,
+    file: &Arc<std::fs::File>,
+    (start, end): (u64, u64),
+    total_size: u64,
+    on_bytes: &(dyn Fn(u64) + Sync),
+) -> std::result::Result<(), RangeError> {
+    let retry = |error: anyhow::Error| RangeError::Retry { error, wait: None };
+    let mut req = http
+        .get(url.clone())
+        .header(header::RANGE, format!("bytes={start}-{end}"));
+    if let Some(tok) = bearer {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().await.map_err(|e| retry(e.into()))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        let wait = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs.min(15)));
+        return Err(RangeError::Retry {
+            error: anyhow::anyhow!("HTTP {status} for bytes {start}-{end}"),
+            wait,
+        });
+    }
+    if status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(RangeError::Unsupported(format!(
+            "HTTP {status} instead of 206"
+        )));
+    }
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(RangeError::Fatal(anyhow::anyhow!(
+            "HTTP {status} while fetching bytes {start}-{end}: {body}"
+        )));
+    }
+
+    let content_range = resp
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if parse_content_range(content_range) != Some((start, end, total_size)) {
+        return Err(RangeError::Unsupported(format!(
+            "requested bytes {start}-{end}/{total_size}, got Content-Range '{content_range}'"
+        )));
+    }
+
+    let expected_len = end - start + 1;
+    let mut written: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| retry(e.into()))?;
+        let len = chunk.len() as u64;
+        if written + len > expected_len {
+            return Err(RangeError::Unsupported(format!(
+                "server sent more than the {expected_len} bytes requested"
+            )));
+        }
+        let file = Arc::clone(file);
+        let offset = start + written;
+        tokio::task::spawn_blocking(move || write_chunk_at(&file, &chunk, offset))
+            .await
+            .map_err(|e| RangeError::Fatal(e.into()))?
+            .map_err(|e| RangeError::Fatal(e.into()))?;
+        written += len;
+        on_bytes(len);
+    }
+    if written != expected_len {
+        return Err(retry(anyhow::anyhow!(
+            "short range read for bytes {start}-{end}: expected {expected_len}, got {written}"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `Ok(None)` when the server does not honour ranges correctly, in which
+/// case nothing is committed and the caller must download the file whole.
 #[allow(clippy::too_many_arguments)]
 async fn download_range_parallel_to_cas(
     http: &Client,
@@ -432,7 +552,7 @@ async fn download_range_parallel_to_cas(
     progress: Option<&ProgressTx>,
     concurrency: usize,
     chunk_bytes: u64,
-) -> Result<(String, u64, PathBuf)> {
+) -> Result<Option<(String, u64, PathBuf)>> {
     let total_size = target.total_size;
     let dig_label = expected_digest.unwrap_or("").to_string();
 
@@ -498,100 +618,54 @@ async fn download_range_parallel_to_cas(
             let dig_label = dig_label.clone();
 
             async move {
-                let expected_len = range_end - range_start + 1;
-                let range_hdr = format!("bytes={range_start}-{range_end}");
-
-                for attempt in 0..4u32 {
-                    let mut req = http.get(url.clone()).header(header::RANGE, &range_hdr);
-                    if let Some(ref tok) = bearer {
-                        req = req.bearer_auth(tok);
-                    }
-                    let resp = match req.send().await {
-                        Ok(r) => r,
-                        Err(e) if attempt < 3 => {
-                            tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
-                            tracing::warn!(attempt, %e, "retrying range chunk");
-                            continue;
-                        }
-                        Err(e) => return Err(anyhow::Error::from(e)),
-                    };
-
-                    let status = resp.status();
-                    if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-                        && attempt < 3
-                    {
-                        let wait_secs = resp
-                            .headers()
-                            .get(header::RETRY_AFTER)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(1 << attempt)
-                            .min(15);
-                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-                        continue;
-                    }
-
-                    if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
-                        let body = resp.text().await.unwrap_or_default();
-                        bail!("HTTP {status} while fetching {range_hdr}: {body}");
-                    }
-
-                    let mut offset = range_start;
-                    let mut written: u64 = 0;
-                    let mut stream = resp.bytes_stream();
-                    while let Some(chunk) = stream.next().await {
-                        let chunk = chunk?;
-                        let len = chunk.len() as u64;
-                        let f_clone = Arc::clone(&file);
-                        let write_off = offset;
-                        tokio::task::spawn_blocking(move || {
-                            write_chunk_at(&f_clone, &chunk, write_off)
-                        })
-                        .await??;
-                        offset += len;
-                        written += len;
-
+                let mut attempt = 0u32;
+                loop {
+                    let chunk_bytes = AtomicU64::new(0);
+                    let on_bytes = |len: u64| {
+                        chunk_bytes.fetch_add(len, Ordering::Relaxed);
                         let total_dl = downloaded.fetch_add(len, Ordering::Relaxed) + len;
-                        if let Some(ref tx) = progress {
-                            let should_emit = {
-                                let mut guard = last_emit.lock().unwrap();
-                                if guard.elapsed() >= Duration::from_millis(80) {
-                                    *guard = Instant::now();
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if should_emit {
-                                emit(
-                                    Some(tx),
-                                    PullEvent::Layer {
-                                        label: label.clone(),
-                                        digest: dig_label.clone(),
-                                        downloaded: total_dl,
-                                        total: total_size,
-                                        cached: false,
-                                        done: false,
-                                    },
-                                );
+                        let Some(ref tx) = progress else { return };
+                        {
+                            let mut guard = last_emit.lock().unwrap();
+                            if guard.elapsed() < Duration::from_millis(80) {
+                                return;
                             }
+                            *guard = Instant::now();
                         }
-                    }
-
-                    if written != expected_len {
-                        if attempt < 3 {
-                            downloaded.fetch_sub(written, Ordering::Relaxed);
-                            tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
-                            continue;
-                        }
-                        bail!(
-                            "short range read for {range_hdr}: expected {expected_len}, got {written}"
+                        emit(
+                            Some(tx),
+                            PullEvent::Layer {
+                                label: label.clone(),
+                                digest: dig_label.clone(),
+                                downloaded: total_dl,
+                                total: total_size,
+                                cached: false,
+                                done: false,
+                            },
                         );
+                    };
+                    let res = fetch_range(
+                        &http,
+                        &url,
+                        bearer.as_deref(),
+                        &file,
+                        (range_start, range_end),
+                        total_size,
+                        &on_bytes,
+                    )
+                    .await;
+                    match res {
+                        Err(RangeError::Retry { error, wait }) if attempt < 3 => {
+                            downloaded
+                                .fetch_sub(chunk_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                            tracing::warn!(attempt, %error, "retrying range chunk");
+                            let backoff = Duration::from_millis(250 * (1 << attempt));
+                            tokio::time::sleep(wait.unwrap_or(backoff)).await;
+                            attempt += 1;
+                        }
+                        other => return other,
                     }
-                    return Ok::<(), anyhow::Error>(());
                 }
-
-                bail!("exhausted retries for {range_hdr}")
             }
         })
         .buffer_unordered(concurrency)
@@ -601,7 +675,13 @@ async fn download_range_parallel_to_cas(
     drop(file);
     if let Err(e) = fetch_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+        return match e {
+            RangeError::Unsupported(reason) => {
+                tracing::warn!(label, %reason, "range download unusable; using a single download");
+                Ok(None)
+            }
+            RangeError::Retry { error, .. } | RangeError::Fatal(error) => Err(error),
+        };
     }
 
     // Compute SHA-256 sequentially over the completed NVMe/page-cache file.
@@ -633,7 +713,7 @@ async fn download_range_parallel_to_cas(
             done: true,
         },
     );
-    Ok((digest, total_size, final_path))
+    Ok(Some((digest, total_size, final_path)))
 }
 
 fn uuid_hex() -> String {
@@ -650,77 +730,149 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::extract::State;
-    use axum::http::{HeaderMap, StatusCode};
+    use axum::http::{HeaderMap, Method, StatusCode};
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
 
-    #[tokio::test]
-    async fn parallel_range_download_matches_sha256() {
-        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
-        let expected_sha = format!("sha256:{}", hex::encode(Sha256::digest(&payload)));
-        let state = Arc::new(payload);
+    const LEN: usize = 512 * 1024;
+    const CHUNK: u64 = 64 * 1024;
 
-        let app = Router::new()
-            .route(
-                "/blob",
-                get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
-                    let len = data.len();
-                    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
-                        && let Some(spec) = range_val.strip_prefix("bytes=")
-                        && let Some((s, e)) = spec.split_once('-')
-                    {
-                        let start: usize = s.parse().unwrap();
-                        let end: usize = e.parse::<usize>().unwrap().min(len - 1);
-                        let slice = data[start..=end].to_vec();
-                        return Response::builder()
-                            .status(StatusCode::PARTIAL_CONTENT)
-                            .header(header::ACCEPT_RANGES, "bytes")
-                            .header(header::CONTENT_LENGTH, slice.len().to_string())
-                            .header(
-                                header::CONTENT_RANGE,
-                                format!("bytes {start}-{end}/{len}"),
-                            )
-                            .body(Body::from(slice))
-                            .unwrap();
-                    }
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::CONTENT_LENGTH, len.to_string())
-                        .body(Body::from((*data).clone()))
-                        .unwrap()
-                        .into_response()
-                }),
-            )
-            .with_state(state);
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Correct,
+        IgnoresRange,
+        WrongOffset,
+        WrongTotal,
+        TooLong,
+        FlakyOnce,
+    }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+    struct Srv {
+        data: Vec<u8>,
+        mode: Mode,
+        ranged: AtomicU64,
+        plain: AtomicU64,
+    }
+
+    async fn blob(State(srv): State<Arc<Srv>>, method: Method, headers: HeaderMap) -> Response {
+        let len = srv.data.len();
+        let whole = || {
+            Response::builder()
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, len)
+                .body(Body::from(srv.data.clone()))
+                .unwrap()
+        };
+        if method == Method::HEAD {
+            return whole();
+        }
+        let Some((start, end)) = headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes=")?.split_once('-'))
+            .map(|(s, e)| (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap()))
+        else {
+            srv.plain.fetch_add(1, Ordering::SeqCst);
+            return whole();
+        };
+        let nth = srv.ranged.fetch_add(1, Ordering::SeqCst);
+        let partial = |s: usize, e: usize, total: usize, body: Vec<u8>| {
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}"))
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let good = srv.data[start..=end].to_vec();
+        match srv.mode {
+            Mode::IgnoresRange => whole(),
+            // Right size, wrong place: always serves the start of the file.
+            Mode::WrongOffset => partial(0, end - start, len, srv.data[..=end - start].to_vec()),
+            Mode::WrongTotal => partial(start, end, len + 1, good),
+            Mode::TooLong => partial(start, end, len, [good, vec![0xff; 100]].concat()),
+            Mode::FlakyOnce if nth == 0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Mode::Correct | Mode::FlakyOnce => partial(start, end, len, good),
+        }
+    }
+
+    /// Download without an expected digest, so nothing but the range checks can
+    /// catch bad data. Returns `(range requests, plain requests)`.
+    async fn check(mode: Mode) -> (u64, u64) {
+        // Every 4-byte word is unique, so misplaced chunks always change the data.
+        let data: Vec<u8> = (0..(LEN / 4) as u32).flat_map(u32::to_le_bytes).collect();
+        let srv = Arc::new(Srv {
+            data,
+            mode,
+            ranged: AtomicU64::new(0),
+            plain: AtomicU64::new(0),
         });
+        let app = Router::new()
+            .route("/blob", get(blob))
+            .with_state(Arc::clone(&srv));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/blob", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
-        let http = Client::new();
-        let url = format!("http://{addr}/blob");
-
         let (digest, size, path) = download_url_to_cas_with_threshold(
-            &http,
+            &Client::new(),
             &url,
             Some("secret-token"),
             &store,
-            Some(&expected_sha),
+            None,
             "test.gguf",
             None,
             None,
-            64 * 1024, // trigger parallel range path on 512 KiB test blob
+            CHUNK,
+            CHUNK,
         )
         .await
         .unwrap();
 
-        assert_eq!(digest, expected_sha);
-        assert_eq!(size, 512 * 1024);
-        assert_eq!(std::fs::metadata(path).unwrap().len(), 512 * 1024);
+        assert!(std::fs::read(path).unwrap() == srv.data, "content differs");
+        assert_eq!(size, LEN as u64);
+        assert_eq!(
+            digest,
+            format!("sha256:{}", hex::encode(Sha256::digest(&srv.data)))
+        );
+        assert_eq!(std::fs::read_dir(store.tmp_dir()).unwrap().count(), 0);
+        (
+            srv.ranged.load(Ordering::SeqCst),
+            srv.plain.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn parallel_download_reassembles_many_chunks() {
+        assert_eq!(check(Mode::Correct).await, (LEN as u64 / CHUNK, 0));
+    }
+
+    #[tokio::test]
+    async fn transient_error_retries_only_that_chunk() {
+        assert_eq!(check(Mode::FlakyOnce).await, (LEN as u64 / CHUNK + 1, 0));
+    }
+
+    #[tokio::test]
+    async fn bad_range_servers_fall_back_to_one_plain_download() {
+        for mode in [
+            Mode::IgnoresRange,
+            Mode::WrongOffset,
+            Mode::WrongTotal,
+            Mode::TooLong,
+        ] {
+            let (ranged, plain) = check(mode).await;
+            assert_eq!(plain, 1);
+            // No chunk may be retried against a server that mishandles ranges.
+            assert!(ranged <= LEN as u64 / CHUNK, "{ranged} range requests");
+        }
+    }
+
+    #[test]
+    fn content_range_parsing_is_strict() {
+        assert_eq!(parse_content_range("bytes 5-9/100"), Some((5, 9, 100)));
+        for bad in ["", "bytes 5-9/*", "bytes */100", "items 5-9/100", "5-9/100"] {
+            assert_eq!(parse_content_range(bad), None, "{bad}");
+        }
     }
 }
