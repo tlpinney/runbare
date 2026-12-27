@@ -1191,7 +1191,7 @@ async fn main() -> Result<()> {
                 install_dir.display()
             );
             let script = r#"set -eu
-SCRIPT="$(curl -fsSL https://runbare.dev/install.sh 2>/dev/null || curl -fsSL https://raw.githubusercontent.com/tlpinney/runbare/main/site/install.sh)"
+SCRIPT="$(curl -fsSL https://runbare.dev/install.sh)"
 printf '%s\n' "$SCRIPT" | sh"#;
             let status = std::process::Command::new("sh")
                 .arg("-c")

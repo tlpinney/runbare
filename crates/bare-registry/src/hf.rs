@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tracing::info;
 
-use crate::{ProgressTx, emit, stream_response_to_cas};
+use crate::{ProgressTx, download_url_to_cas, emit, stream_response_to_cas};
 
 #[derive(Debug, Deserialize)]
 struct HfTreeEntry {
@@ -160,9 +160,11 @@ pub async fn pull_hf(
             selected.path
         );
         info!(file = %selected.path, size = expected_size, "downloading GGUF from Hugging Face");
-        let resp = hf_auth_header(http.get(&dl_url)).send().await?;
-        let (digest, size, _) = stream_response_to_cas(
-            resp,
+        let hf_token = resolve_hf_token();
+        let (digest, size, _) = download_url_to_cas(
+            http,
+            &dl_url,
+            hf_token.as_deref(),
             store,
             expected_digest.as_deref(),
             &selected.path,
@@ -339,9 +341,11 @@ async fn pull_native_hf_manifest(
             .with_context(|| format!("layer {} missing filename annotation", layer.digest))?;
         let layer_url = format!("https://huggingface.co/{repo_id}/resolve/{revision}/{filename}");
         info!(%filename, digest = %layer.digest, "downloading layer from Hugging Face");
-        let resp = hf_auth_header(http.get(&layer_url)).send().await?;
-        stream_response_to_cas(
-            resp,
+        let hf_token = resolve_hf_token();
+        download_url_to_cas(
+            http,
+            &layer_url,
+            hf_token.as_deref(),
             store,
             Some(&layer.digest),
             &label,

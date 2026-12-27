@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="runbare logo">
+  <!-- Perimeter pins (top, bottom, left, right) -->
+  <g fill="#f4f4f5">
+    <!-- Top pins -->
+    <rect x="19" y="4" width="4.5" height="9" rx="0.8"/>
+    <rect x="40.5" y="4" width="4.5" height="9" rx="0.8"/>
+    <!-- Bottom pins -->
+    <rect x="19" y="51" width="4.5" height="9" rx="0.8"/>
+    <rect x="40.5" y="51" width="4.5" height="9" rx="0.8"/>
+    <!-- Left pins -->
+    <rect x="4" y="19" width="9" height="4.5" rx="0.8"/>
+    <rect x="4" y="40.5" width="9" height="4.5" rx="0.8"/>
+    <!-- Right pins -->
+    <rect x="51" y="19" width="9" height="4.5" rx="0.8"/>
+    <rect x="51" y="40.5" width="9" height="4.5" rx="0.8"/>
+  </g>
+  <!-- Bare silicon die frame -->
+  <rect x="13" y="13" width="38" height="38" rx="2.5" stroke="#f4f4f5" stroke-width="4.5"/>
+  <!-- Diagonal lightning execution cut -->
+  <path d="M49 15 L31 31.5 L37.5 31.5 L15 49 L33 32.5 L26.5 32.5 Z" fill="#f4f4f5" stroke="#f4f4f5" stroke-width="1.2" stroke-linejoin="miter"/>
+</svg>

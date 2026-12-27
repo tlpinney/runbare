@@ -79,6 +79,7 @@ pub fn openai_router(state: ProxyState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(crate::audio_proxy::MAX_UPLOAD_BYTES)),
         )
         .route("/v1/audio/speech", post(audio_speech))
+        .route("/v1/realtime", get(crate::realtime::realtime_ws))
         // Ollama drop-in API compatibility (`/api/*`)
         .route("/api/tags", get(ollama::tags))
         .route("/api/ps", get(ollama::ps))
@@ -134,7 +135,7 @@ async fn prometheus_metrics(State(state): State<ProxyState>) -> impl IntoRespons
 
 /// Resolve a user-supplied model name (alias, exact ref, unique substring match,
 /// or optional `claude-*` fallback to a running/pulled VM for Claude Code).
-pub(crate) async fn resolve_model_for_proxy(
+pub async fn resolve_model_for_proxy(
     state: &ProxyState,
     raw: &str,
     allow_claude_fallback: bool,
@@ -192,7 +193,7 @@ pub(crate) async fn resolve_model_for_proxy(
     trimmed.to_string()
 }
 
-pub(crate) async fn ensure_vm_running(
+pub async fn ensure_vm_running(
     state: &ProxyState,
     resolved_model: &str,
 ) -> Result<VmInstance, (StatusCode, String)> {
@@ -238,11 +239,21 @@ pub(crate) async fn ensure_vm_running(
     };
     match state.supervisor.run(&req).await {
         Ok(vm) => {
-            if let Err(e) = wait_for_tcp(&vm.endpoint, Duration::from_secs(30)).await {
-                warn!(model = %resolved_model, error = %e, "shim did not become ready in time");
+            if let Err(e) =
+                wait_for_shim_ready(&state.supervisor, &vm, shim_ready_timeout()).await
+            {
+                // The log tail may hold paths or configuration, so it stays in the daemon log.
+                warn!(
+                    model = %resolved_model,
+                    vm_id = %vm.id,
+                    endpoint = %vm.endpoint,
+                    error = %e,
+                    log_tail = %read_log_tail(&vm.log_path, 20),
+                    "shim did not become ready"
+                );
                 return Err((
                     StatusCode::BAD_GATEWAY,
-                    format!("VM shim failed to become ready: {e}"),
+                    format!("model failed to start (VM {}): {e}", vm.id),
                 ));
             }
             Ok(vm)
@@ -310,8 +321,9 @@ fn mem_headroom_bytes() -> u64 {
         .unwrap_or(DEFAULT_MEM_HEADROOM_BYTES)
 }
 
-/// Estimate total weight bytes needed to load `reference`.
-/// Sums WEIGHTS + SPECULATOR + PLE manifest layers, and for small JSON-manifest
+/// Estimate total resident weight bytes needed to load `reference`.
+/// Sums WEIGHTS + SPECULATOR manifest layers (excluding NVMe-streamed PLE tables, which
+/// are read on-demand via `pread()` and do not reside in RAM/VRAM). For small JSON-manifest
 /// blobs (e.g. multi-file image/diffusion manifests pointing to external `.safetensors`),
 /// sums the on-disk file sizes of referenced weight paths (`mmdit`, `te`, `vae`, `weights`).
 pub(crate) fn estimate_model_mem_bytes(store: &Store, reference: &str) -> Option<u64> {
@@ -337,9 +349,6 @@ pub(crate) fn estimate_model_mem_bytes(store: &Store, reference: &str) -> Option
     if let Some(s) = manifest.layer_by_role(roles::SPECULATOR) {
         total = total.saturating_add(s.size);
     }
-    if let Some(p) = manifest.layer_by_role(roles::PLE) {
-        total = total.saturating_add(p.size);
-    }
     Some(total)
 }
 
@@ -363,6 +372,20 @@ fn parse_json_manifest_weights_bytes(raw: &str) -> Option<u64> {
         }
     }
     found_any.then_some(sum)
+}
+
+/// Engines whose loader never holds the full weights in host RAM on a discrete GPU:
+/// `gguf_cuda` uploads from a read-only file mapping and `qwen4` uses a 64 MiB
+/// staging buffer. Do not add an engine without checking its loader.
+const VRAM_STREAMING_SHIMS: &[&str] = &["bare-shim-gguf", "bare-shim-qwen4", "runbare-qwen4-cuda"];
+
+/// `extra` is a comma-separated list of further shim names, from the
+/// `BARE_VRAM_STREAMING_SHIMS` environment variable.
+fn shim_streams_to_vram(shim: &std::path::Path, extra: &str) -> bool {
+    let Some(name) = shim.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    VRAM_STREAMING_SHIMS.contains(&name) || extra.split(',').any(|e| e.trim() == name)
 }
 
 /// Pre-flight host memory guard before spawning a model shim.
@@ -392,7 +415,21 @@ pub(crate) async fn ensure_memory_available(
         return Ok(());
     }
     let headroom = mem_headroom_bytes();
-    let required = weight_bytes.saturating_add(headroom);
+    // On discrete-GPU Linux x86_64 hosts (separate host RAM and VRAM), engines that
+    // stream weights straight into VRAM need only the headroom. Everything else,
+    // including CPU shims on GPU hosts, may hold the full weights in host RAM.
+    let discrete_cuda_host = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && std::path::Path::new("/dev/nvidia0").exists();
+    let extra_streaming = std::env::var("BARE_VRAM_STREAMING_SHIMS").unwrap_or_default();
+    let streams_to_vram = discrete_cuda_host
+        && supervisor
+            .shim_for_model(incoming_model)
+            .is_some_and(|shim| shim_streams_to_vram(&shim, &extra_streaming));
+    let required = if streams_to_vram {
+        headroom
+    } else {
+        weight_bytes.saturating_add(headroom)
+    };
 
     let Some(mut avail) = read_available_mem_bytes() else {
         return Ok(());
@@ -1500,29 +1537,71 @@ where
     }
 }
 
-async fn wait_for_tcp(endpoint: &str, timeout: Duration) -> anyhow::Result<()> {
+fn shim_ready_timeout() -> Duration {
+    let secs = std::env::var("BARE_SHIM_READY_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(120);
+    Duration::from_secs(secs)
+}
+
+/// Last `max_lines` non-empty lines of a log, reading at most its final 64 KiB.
+fn read_log_tail(path: &std::path::Path, max_lines: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 64 * 1024;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(MAX_TAIL_BYTES)))?;
+        let mut buf = Vec::new();
+        file.take(MAX_TAIL_BYTES).read_to_end(&mut buf)?;
+        Ok(buf)
+    };
+    let Ok(buf) = read() else {
+        return String::new();
+    };
+    let content = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(max_lines)..].join("\n")
+}
+
+/// Errors from this function are returned to API clients, so they must not
+/// include log output, paths or endpoints.
+async fn wait_for_shim_ready(
+    supervisor: &ShimSupervisor,
+    vm: &VmInstance,
+    timeout: Duration,
+) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    if let Some(sock_path) = endpoint.strip_prefix("unix://") {
-        loop {
-            if tokio::net::UnixStream::connect(sock_path).await.is_ok() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("timed out waiting for unix://{sock_path}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-    let addr = endpoint
-        .strip_prefix("http://")
-        .unwrap_or(endpoint)
-        .to_string();
+    let unix_sock = vm.endpoint.strip_prefix("unix://").map(str::to_string);
+    let tcp_addr = if unix_sock.is_none() {
+        Some(
+            vm.endpoint
+                .strip_prefix("http://")
+                .unwrap_or(&vm.endpoint)
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
     loop {
-        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+        let connected = if let Some(sock_path) = &unix_sock {
+            tokio::net::UnixStream::connect(sock_path).await.is_ok()
+        } else if let Some(addr) = &tcp_addr {
+            tokio::net::TcpStream::connect(addr).await.is_ok()
+        } else {
+            false
+        };
+        if connected {
             return Ok(());
         }
+        if !supervisor.is_running(&vm.id).await {
+            anyhow::bail!("engine exited during startup");
+        }
         if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for {addr}");
+            anyhow::bail!("engine not ready after {}s", timeout.as_secs());
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1555,5 +1634,57 @@ mod tests {
         assert_eq!(parse_json_manifest_weights_bytes("not json"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn only_known_streaming_shims_skip_the_weight_check() {
+        let streams = |name: &str, extra: &str| {
+            shim_streams_to_vram(&std::path::Path::new("/opt/shims").join(name), extra)
+        };
+        assert!(streams("bare-shim-gguf", ""));
+        assert!(streams("runbare-qwen4-cuda", ""));
+        for shim in ["bare-shim-kvm", "runbare-lfm3", "bare-shim-custom", "oei-cpu"] {
+            assert!(!streams(shim, ""), "{shim}");
+        }
+        assert!(streams("bare-shim-custom", "other, bare-shim-custom"));
+    }
+
+    #[test]
+    fn log_tail_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shim.log");
+        let mut log = "x".repeat(200 * 1024);
+        log.push_str("\nfirst\n\nsecond\nthird\n");
+        std::fs::write(&path, log).unwrap();
+        assert_eq!(read_log_tail(&path, 2), "second\nthird");
+        assert!(read_log_tail(&path, 20).len() <= 64 * 1024);
+        assert_eq!(read_log_tail(&dir.path().join("missing"), 20), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_failure_does_not_expose_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let supervisor = ShimSupervisor::new(store, None);
+        let log_path = dir.path().join("shim.log");
+        std::fs::write(&log_path, "API_TOKEN=hunter2 /srv/private/model\n").unwrap();
+        let vm = VmInstance {
+            id: "abc123".into(),
+            name: None,
+            image_ref: "test:latest".into(),
+            platform: Platform::current(),
+            status: VmStatus::Running,
+            pid: None,
+            endpoint: format!("unix://{}/shim.sock", dir.path().display()),
+            shim_path: "/opt/shims/test".into(),
+            bundle_dir: dir.path().into(),
+            log_path,
+            created_at: chrono::Utc::now(),
+        };
+        let msg = wait_for_shim_ready(&supervisor, &vm, Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(msg, "engine exited during startup");
     }
 }

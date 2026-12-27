@@ -1,7 +1,7 @@
 //! Generic managed HTTP/WebSocket services (`services.toml`) for `bared`.
 //!
-//! Lets `bared` own the listening port for non-LLM GPU workloads (ComfyUI,
-//! Whisper/TTS servers, image/video workers), scale them to zero (`0 MiB` GPU)
+//! Lets `bared` own the listening port for non-LLM GPU workloads
+//! (Whisper/TTS servers, image/video workers), scale them to zero (`0 MiB` GPU)
 //! when idle or when a `benchmark` lease is active, wake them on demand when
 //! requests arrive, and record request traces into `telemetry.db` and `/ui`.
 
@@ -402,40 +402,6 @@ impl ServiceManager {
             .map(|s| (s.spec.name.clone(), format!("http://{}", s.spec.listen)))
     }
 
-    /// Return `(name, base_url)` for a managed scale-to-zero ComfyUI service
-    /// (`kind == "comfyui"` or `name == "comfyui"`), used as the automatic
-    /// long-tail fallback by `comfy_proxy`.
-    pub fn comfy_compat_upstream(&self) -> Option<(String, String)> {
-        self.services
-            .iter()
-            .find(|s| {
-                s.spec.kind.eq_ignore_ascii_case("comfyui")
-                    || s.spec.name.eq_ignore_ascii_case("comfyui")
-            })
-            .map(|s| (s.spec.name.clone(), format!("http://{}", s.spec.listen)))
-    }
-
-    /// Stop a specific managed service by name (e.g., evict fallback ComfyUI
-    /// before booting a native GPU shim to guarantee zero OOMs).
-    pub async fn stop_service(&self, name: &str, reason: &str) {
-        for svc in self.services.iter() {
-            if svc.spec.name.eq_ignore_ascii_case(name) {
-                svc.stop(reason).await;
-            }
-        }
-    }
-
-    /// Return true if the named managed service currently has a live process
-    /// (without waking it if it is scaled to zero).
-    pub async fn is_service_running(&self, name: &str) -> bool {
-        for svc in self.services.iter() {
-            if svc.spec.name.eq_ignore_ascii_case(name) {
-                return svc.is_alive().await.is_some();
-            }
-        }
-        false
-    }
-
     #[allow(dead_code)]
     pub async fn stop_all(&self) {
         for svc in self.services.iter() {
@@ -566,7 +532,7 @@ async fn handle_proxy_request(
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     // Gate requests to benchmark-evictable services before waking them so an
-    // incoming batch request (e.g. ComfyUI /prompt) never boots or touches VRAM
+    // incoming batch request never boots or touches VRAM
     // while an exclusive benchmark lease is active.
     if svc.spec.evict_on_benchmark && scheduler.status().should_unload_batch_vram {
         info!(

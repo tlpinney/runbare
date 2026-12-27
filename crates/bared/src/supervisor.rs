@@ -268,6 +268,18 @@ impl ShimSupervisor {
             .unwrap_or(false)
     }
 
+    /// Path of the shim that `run` would launch for `reference` by default.
+    pub(crate) fn shim_for_model(&self, reference: &str) -> Option<PathBuf> {
+        let (_, _, config) = self.store.load_manifest_and_config(reference).ok()?;
+        self.resolve_shim(
+            &None,
+            &config.platform,
+            &config.model_arch,
+            &config.quant,
+        )
+        .ok()
+    }
+
     fn resolve_shim(
         &self,
         override_path: &Option<PathBuf>,
