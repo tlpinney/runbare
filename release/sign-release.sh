@@ -10,6 +10,10 @@
 # with the maintainer's SSH key (namespace runbare-release), verifies against both
 # signing/allowed_signers and GitHub's ssh_signing_keys, uploads, and publishes the release.
 #
+# Before notarizing, the signed binaries must answer with a real model on both engines on another
+# Mac: set RUNBARE_TEST_HOST to its ssh name (see release/check-mac-engines.sh). To publish without
+# that check, set RUNBARE_SKIP_ENGINE_CHECK=1.
+#
 # CI never holds a signing key or Apple credentials.
 set -eu
 
@@ -27,6 +31,11 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+
+if [ "${RUNBARE_SKIP_ENGINE_CHECK:-}" != 1 ] && [ -z "${RUNBARE_TEST_HOST:-}" ]; then
+  echo "set RUNBARE_TEST_HOST to a Mac to test the engines on, or RUNBARE_SKIP_ENGINE_CHECK=1 to skip" >&2
+  exit 1
+fi
 
 draft="$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)"
 [ "$draft" = true ] || { echo "$tag is not a draft release; refusing to change it" >&2; exit 1; }
@@ -73,6 +82,12 @@ if [ -e "$archive" ]; then
     fi
     codesign --verify --strict --verbose=2 "$bin"
   done
+
+  if [ "${RUNBARE_SKIP_ENGINE_CHECK:-}" = 1 ]; then
+    echo "WARNING: publishing without testing the Mac engines (RUNBARE_SKIP_ENGINE_CHECK=1)" >&2
+  else
+    "$root/release/check-mac-engines.sh" "$work/$name"
+  fi
 
   echo "Notarizing $name with keychain profile $notary_profile (this can take a couple minutes)"
   ditto -c -k --keepParent "$work/$name" "$work/notarize.zip"
