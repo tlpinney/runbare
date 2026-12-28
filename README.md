@@ -22,27 +22,36 @@ curl -fsSL https://runbare.dev/install.sh | sh
 brew install tlpinney/tap/runbare
 ```
 
-### 2. Start the scale-to-zero daemon (`bared`)
+The Mac download includes the engines. On Linux with an NVIDIA GPU, also build the CUDA engine (needs the CUDA toolkit):
+
+```bash
+git clone https://github.com/tlpinney/runbare.git
+make -C runbare/engines/gguf_cuda install CUDA_ARCH="-arch=sm_120"   # sm_121 for DGX Spark, sm_90 for H100
+```
+
+### 2. Start the server
 
 ```bash
 bare service install
 bare service status
 ```
 
-### 3. Pull or import a model and run
+### 3. Chat with a model
 
 ```bash
-# Pull from Hugging Face or OCI registry
-bare pull qwen3-4b
-
-# Or import existing local Ollama models with zero re-download
+# Use a model you already have in Ollama, with no second download
 bare import --from-ollama qwen3:8b
+bare chat qwen3:8b "Hello"
 
-# Chat, benchmark, or monitor
-bare chat qwen3-4b "Explain CUDA Graphs in two sentences"
-bare bench qwen3-4b --markdown
+# Or, on a Mac, download one
+bare pull qwen3-4b
+bare chat qwen3-4b "Hello"
+
+# See what's running
 bare top
 ```
+
+Models unload after five idle minutes by default.
 
 ## Drop-In APIs (`http://127.0.0.1:8080`)
 
@@ -58,14 +67,16 @@ bare top
   bare (CLI)  /  OpenAI · Ollama · Anthropic Clients (:8080)
         │
         ▼
-  bared (Scale-to-Zero Daemon)
+  bared (background server)
    ├── hf:// & oci:// Registry Client + SHA-256 Store (~/.bared/)
    ├── SQLite Metadata Index + Exclusive GPU Lease Coordinator
    └── Pluggable Engine Supervisor (1 process per model, 0 GiB when idle)
-        ├── engines/gguf_metal   (Apple Silicon Metal)
-        ├── engines/gguf_cuda    (NVIDIA CUDA)
-        └── engines/qwen3_hvf    (macOS Hypervisor.framework + Metal)
+        ├── engines/gguf_metal   (Mac: GGUF models on Metal)
+        ├── engines/gguf_cuda    (NVIDIA: GGUF models on CUDA)
+        └── engines/qwen3_hvf    (Mac: Qwen3-4B in a bare-metal micro-VM)
 ```
+
+Each engine is a separate program. The GGUF engines run directly on the GPU, with no VM, container, or Python. The micro-VM engine runs Qwen3-4B in a tiny virtual machine with no operating system inside, just a kernel of a few kilobytes, and uses the Mac's GPU for the heavy math.
 
 ## Building from Source (Rust 1.85+)
 
