@@ -118,7 +118,7 @@ enum Commands {
     /// List locally stored VM images
     Images,
 
-    /// List built-in default models available to pull (e.g. `bare pull inkling-2-mini`)
+    /// List built-in default models available to pull (e.g. `bare pull qwen3-4b`)
     #[command(visible_alias = "catalog")]
     Models {
         /// Output as JSON
@@ -897,7 +897,7 @@ async fn main() -> Result<()> {
                         m.alias, m.quant, m.size, m.ctx, st, m.reference
                     );
                 }
-                println!("\nPull any model with:  bare pull <alias>   (e.g. bare pull inkling-2-mini)");
+                println!("\nPull any model with:  bare pull <alias>   (e.g. bare pull qwen3-4b)");
             }
         }
         Commands::Rmi { reference } => {

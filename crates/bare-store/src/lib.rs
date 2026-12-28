@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use bare_spec::{
     Descriptor, ImageManifest, ImageRecord, ImageRef, ImportRequest, Platform, VmConfig,
-    annotations, media_types, resolve_alias, roles,
+    annotations, media_types, roles,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -260,16 +260,16 @@ impl Store {
         Ok(out)
     }
 
-    /// Look up an installed image by reference or short alias.
+    /// Look up an installed image by reference or short name.
     ///
-    /// Aliases such as `qwen3:8b` name a runbare model, but `bare import --from-ollama qwen3:8b`
-    /// saves `local/qwen3:8b`. The runbare model wins if it is installed; otherwise the import is used.
+    /// `bare import --from-ollama qwen3:8b` saves `local/qwen3:8b`, so a name without a `/` also
+    /// matches an import. If the name is a runbare alias (`qwen3:4b`), the runbare model wins when installed.
     pub fn get_image(&self, reference: &str) -> Result<Option<ImageRecord>> {
         if let Some(rec) = self.find_image(reference)? {
             return Ok(Some(rec));
         }
         let name = reference.trim();
-        if resolve_alias(name) == name || name.contains('/') {
+        if name.is_empty() || name.contains('/') {
             return Ok(None);
         }
         self.find_image(&format!("local/{name}"))
@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn alias_falls_back_to_imported_model() {
+    fn short_name_falls_back_to_imported_model() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let weights = dir.path().join("model.gguf");
@@ -527,11 +527,16 @@ mod tests {
         import("local/qwen3:8b");
         assert_eq!(found("qwen3:8b").as_deref(), Some("local/qwen3:8b"));
 
-        // The runbare model wins once it is installed, and deleting it leaves the import.
-        import("hf://tlpinney/runbare-qwen3-8b");
-        assert_eq!(found("qwen3:8b").as_deref(), Some("hf://tlpinney/runbare-qwen3-8b"));
+        // Names that aren't runbare aliases work the same way for `bare rmi`.
         assert!(store.delete_image("qwen3:8b").unwrap());
-        assert_eq!(found("qwen3:8b").as_deref(), Some("local/qwen3:8b"));
+        assert_eq!(found("local/qwen3:8b"), None);
+
+        // The runbare model wins once it is installed, and deleting it leaves the import.
+        import("local/qwen3:4b");
+        import("hf://tlpinney/runbare-qwen3-4b");
+        assert_eq!(found("qwen3:4b").as_deref(), Some("hf://tlpinney/runbare-qwen3-4b"));
+        assert!(store.delete_image("qwen3:4b").unwrap());
+        assert_eq!(found("qwen3:4b").as_deref(), Some("local/qwen3:4b"));
     }
 
     #[test]

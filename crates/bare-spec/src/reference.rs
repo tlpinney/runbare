@@ -45,7 +45,7 @@ pub struct DefaultModelEntry {
     pub description: &'static str,
 }
 
-/// Built-in default models that can be pulled by short alias (e.g. `bare pull inkling-2-mini`).
+/// Built-in default models that can be pulled by short alias (e.g. `bare pull qwen3-4b`).
 pub const DEFAULT_MODELS: &[DefaultModelEntry] = &[
     DefaultModelEntry {
         alias: "qwen3-4b",
@@ -55,27 +55,7 @@ pub const DEFAULT_MODELS: &[DefaultModelEntry] = &[
         size: "2.6 GiB",
         ctx: "32K",
         status: "live",
-        description: "Qwen3-4B-Instruct-2507 (Apache-2.0, M3/M4 Metal & NVIDIA L4 CUDA)",
-    },
-    DefaultModelEntry {
-        alias: "inkling-2-mini",
-        reference: "hf://tlpinney/runbare-inkling-2-mini",
-        arch: "inkling2_loop",
-        quant: "q2m3+dspark",
-        size: "8.9 GiB",
-        ctx: "4K",
-        status: "live",
-        description: "Thinking Machines Lab Inkling-2-Mini 26.4B/3.4B MoE (16 GB+ Mac & L4)",
-    },
-    DefaultModelEntry {
-        alias: "qwen3-8b",
-        reference: "hf://tlpinney/runbare-qwen3-8b",
-        arch: "qwen3",
-        quant: "q4m3+eagle3",
-        size: "~5.1 GiB",
-        ctx: "32K",
-        status: "soon",
-        description: "Qwen3-8B (upcoming)",
+        description: "Qwen3-4B-Instruct-2507 (Apache-2.0, Apple Silicon Macs)",
     },
 ];
 
@@ -84,10 +64,6 @@ pub const DEFAULT_MODELS: &[DefaultModelEntry] = &[
 pub fn resolve_alias(raw: &str) -> &str {
     match raw.trim() {
         "qwen3-4b" | "qwen3:4b" | "runbare-qwen3-4b" => "hf://tlpinney/runbare-qwen3-4b",
-        "qwen3-8b" | "qwen3:8b" | "runbare-qwen3-8b" => "hf://tlpinney/runbare-qwen3-8b",
-        "inkling-2-mini" | "inkling2-mini" | "inkling-2:mini" | "runbare-inkling-2-mini" => {
-            "hf://tlpinney/runbare-inkling-2-mini"
-        }
         other => other,
     }
 }
@@ -240,18 +216,19 @@ mod tests {
     fn resolves_short_aliases() {
         assert_eq!(resolve_alias("qwen3-4b"), "hf://tlpinney/runbare-qwen3-4b");
         assert_eq!(resolve_alias("qwen3:4b"), "hf://tlpinney/runbare-qwen3-4b");
-        assert_eq!(
-            resolve_alias("inkling-2-mini"),
-            "hf://tlpinney/runbare-inkling-2-mini"
-        );
-        assert_eq!(
-            ImageRef::parse("inkling2-mini").unwrap().canonical(),
-            "hf://tlpinney/runbare-inkling-2-mini"
-        );
+        // Not runbare models: these names are left for imports such as `local/qwen3:8b`.
+        assert_eq!(resolve_alias("qwen3:8b"), "qwen3:8b");
         assert_eq!(
             ImageRef::parse("qwen3-4b").unwrap().canonical(),
             "hf://tlpinney/runbare-qwen3-4b"
         );
         assert_eq!(resolve_alias("local/custom:v1"), "local/custom:v1");
+    }
+
+    #[test]
+    fn default_models_match_their_aliases() {
+        for m in DEFAULT_MODELS {
+            assert_eq!(resolve_alias(m.alias), m.reference);
+        }
     }
 }
