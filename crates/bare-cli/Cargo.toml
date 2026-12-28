@@ -1,6 +1,6 @@
 [package]
 name = "bare-cli"
-description = "CLI for runbare — bare-metal LLM micro-VM runtime (bare chat, bench, top, trace, profile, doctor)"
+description = "Command line for runbare, a small, open-source model server for Macs and NVIDIA GPUs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

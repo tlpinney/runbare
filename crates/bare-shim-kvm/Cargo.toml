@@ -1,6 +1,6 @@
 [package]
 name = "bare-shim-kvm"
-description = "Native Linux /dev/kvm bare-metal micro-VM shim for runbare"
+description = "Demo Linux KVM micro-VM shim for runbare"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
