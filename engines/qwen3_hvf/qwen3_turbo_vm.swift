@@ -268,16 +268,17 @@ final class GGUFLoader {
         let pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
         self.preTokenizerRegex = try! NSRegularExpression(pattern: pattern, options: [])
 
-        // Check for standalone self-contained Runbare Q4M3/Q8M3 v3 cache ("CKM3MC3V")
+        // Check for a standalone self-contained Runbare Q4M3/Q8M3 cache (v2 or v3)
         var magic: UInt64 = 0
-        if fileSize >= 16384 && pread(fd, &magic, 8, 0) == 8 && magic == 0x5633_434D_334D_4B43 {
+        if fileSize >= 16384 && pread(fd, &magic, 8, 0) == 8
+            && (magic == weightCacheMagicV3 || magic == weightCacheMagicV2) {
             self.isStandaloneCache = true
             let hdrPage = UnsafeMutableRawPointer.allocate(byteCount: 16384, alignment: 16384)
             defer { hdrPage.deallocate() }
             guard preadAllFD(fd, hdrPage, 16384, 0) else {
                 fputs("[turbo-vmm] failed to read standalone Q4M3 header\n", stderr); exit(1)
             }
-            let hdr = hdrPage.load(as: WeightCacheHeader.self)
+            let hdr = loadWeightCacheHeader(hdrPage)
             self.nLayers = Int(hdr.nLayers)
             self.dim = Int(hdr.dim)
             self.hiddenDim = Int(hdr.hiddenDim)
@@ -382,7 +383,9 @@ final class GGUFLoader {
             default: break
             }
         }
-        guard rU32() == 0x46554747 else { exit(1) }
+        guard rU32() == 0x46554747 else {
+            fputs("[turbo-vmm error] unrecognized model file: expected GGUF or a runbare Q4M3/Q8M3 cache (v2 or v3)\n", stderr); exit(1)
+        }
         _ = rU32()
         let nTensors = Int(rU64()); let nKV = Int(rU64())
         for _ in 0..<nKV {
@@ -7147,8 +7150,11 @@ func startHTTPListener(host: String, port: UInt16, defaultModel: String, default
 // ----------------------------------------------------------------------------
 // Main Setup: Zero-Copy mmap Weight Cache + Q8M3 / Q4M3 + Bare-Metal EL1
 // ----------------------------------------------------------------------------
+let weightCacheMagicV2: UInt64 = 0x5632_434D_334D_4B43 // "CKM3MC2V" (standalone self-contained, Qwen3 only)
+let weightCacheMagicV3: UInt64 = 0x5633_434D_334D_4B43 // "CKM3MC3V" (standalone self-contained, generic dense GQA)
+
 struct WeightCacheHeader {
-    var magic: UInt64        = 0x5633_434D_334D_4B43 // "CKM3MC3V" (standalone self-contained, generic dense GQA)
+    var magic: UInt64        = weightCacheMagicV3
     var mode: UInt32         = 0                     // 0 = Q8M3, 1 = Q4M3
     var nLayers: UInt32      = 0
     var dim: UInt32          = 0
@@ -7176,6 +7182,31 @@ struct WeightCacheHeader {
     var hasUntiedOut: UInt32 = 0
     var archFlags: UInt32    = 1                     // bit 0: hasQKNorm, bit 1: isInterleavedRope, bit 2: hasQKVBias
     var bosTokenId: UInt32   = 0
+}
+
+/// Read a v2 or v3 cache header. v2 has the same fields but predates `archFlags`, `hasUntiedOut` and
+/// `bosTokenId` (all zero on disk): it was only written for Qwen3, which has QK-norm and tied embeddings.
+func loadWeightCacheHeader(_ page: UnsafeRawPointer) -> WeightCacheHeader {
+    var hdr = page.load(as: WeightCacheHeader.self)
+    if hdr.magic == weightCacheMagicV2 {
+        hdr.archFlags = 1
+        hdr.hasUntiedOut = 0
+        hdr.bosTokenId = 0
+    }
+    return hdr
+}
+
+/// Read layer `l`'s offsets. v2 stores 12 words per layer, without v3's three QKV bias offsets.
+func loadLayerDesc(_ page: UnsafeRawPointer, magic: UInt64, layer l: Int) -> TurboLayerDesc {
+    if magic != weightCacheMagicV2 {
+        return page.load(fromByteOffset: 256 + l * MemoryLayout<TurboLayerDesc>.stride, as: TurboLayerDesc.self)
+    }
+    func w(_ i: Int) -> UInt64 { page.load(fromByteOffset: 256 + (l * 12 + i) * 8, as: UInt64.self) }
+    return TurboLayerDesc(
+        attnNormOff: Int(w(0)), qNormOff: Int(w(1)), kNormOff: Int(w(2)),
+        qBiasOff: 0, kBiasOff: 0, vBiasOff: 0, ffnNormOff: Int(w(3)),
+        qkvQS: w(4), qkvSC: w(5), woQS: w(6), woSC: w(7),
+        guQS: w(8), guSC: w(9), wdQS: w(10), wdSC: w(11))
 }
 
 func defaultWeightCachePath(ggufPath: String, kernelPath: String, useQ4: Bool) -> String {
@@ -7283,14 +7314,14 @@ if gguf.isStandaloneCache || (opt.useWeightCache && opt.packOutPath.isEmpty) {
         let hdrPage = UnsafeMutableRawPointer.allocate(byteCount: 16384, alignment: 16384)
         defer { hdrPage.deallocate() }
         if cst.st_size >= 16384 && preadAllFD(cfd, hdrPage, 16384, 0) {
-            let hdr = hdrPage.load(as: WeightCacheHeader.self)
+            let hdr = loadWeightCacheHeader(hdrPage)
             let tokOffBytes = vocabSize * 4
             let tokLenBytes = vocabSize * 2
             let expectedMin = 16384 + Int(hdr.wGlobalBytes) + Int(hdr.wLayersBytes) + tokOffBytes + tokLenBytes + Int(hdr.tokBlobBytes)
             let ggufMatch = gguf.isStandaloneCache
                 || (hdr.ggufFileSize == UInt64(gguf.fileSize) && hdr.ggufMtimeSec == gguf.fileMtimeSec)
             let expectedArchFlags: UInt32 = (gguf.hasQKNorm ? 1 : 0) | (gguf.isInterleavedRope ? 2 : 0) | (gguf.hasQKVBias ? 4 : 0) | (gguf.embIsQ4 ? 8 : 0)
-            if hdr.magic == 0x5633_434D_334D_4B43
+            if (hdr.magic == weightCacheMagicV3 || hdr.magic == weightCacheMagicV2)
                 && hdr.mode == (opt.useQ4 ? 1 : 0)
                 && hdr.archFlags == expectedArchFlags
                 && hdr.nLayers == UInt32(gguf.nLayers)
@@ -7313,10 +7344,9 @@ if gguf.isStandaloneCache || (opt.useWeightCache && opt.packOutPath.isEmpty) {
                     embQSO = Int(hdr.embQSO); embSCO = Int(hdr.embSCO)
                     clsQSO = Int(hdr.clsQSO); clsSCO = Int(hdr.clsSCO)
                     outNO  = Int(hdr.outNO)
-                    let descStride = MemoryLayout<TurboLayerDesc>.stride
                     turboLayers.reserveCapacity(gguf.nLayers)
                     for l in 0..<gguf.nLayers {
-                        turboLayers.append(hdrPage.load(fromByteOffset: 256 + l * descStride, as: TurboLayerDesc.self))
+                        turboLayers.append(loadLayerDesc(hdrPage, magic: hdr.magic, layer: l))
                     }
                     let tokBase = off_t(16384 + wGlobalSize + wLayersSize)
                     _ = preadAllFD(cfd, ram.advanced(by: offTokOff), tokOffBytes, tokBase)
@@ -7515,7 +7545,7 @@ if loadedFromMmapCache {
             let hdrPage = UnsafeMutableRawPointer.allocate(byteCount: 16384, alignment: 16384)
             memset(hdrPage, 0, 16384)
             let hdr = WeightCacheHeader(
-                magic: 0x5633_434D_334D_4B43,
+                magic: weightCacheMagicV3,
                 mode: opt.useQ4 ? 1 : 0,
                 nLayers: UInt32(gguf.nLayers), dim: UInt32(gguf.dim), hiddenDim: UInt32(gguf.hiddenDim),
                 nHeads: UInt32(gguf.nHeads), nKvHeads: UInt32(gguf.nKvHeads), headDim: UInt32(gguf.headDim),

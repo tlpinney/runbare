@@ -143,7 +143,11 @@ pub async fn resolve_model_for_proxy(
     let trimmed = raw.trim();
     let aliased = resolve_alias(trimmed);
     if aliased != trimmed {
-        return aliased.to_string();
+        // Prefer whatever is installed under this name, including an Ollama import (`local/<name>`).
+        return match state.store.get_image(trimmed) {
+            Ok(Some(rec)) => rec.reference,
+            _ => aliased.to_string(),
+        };
     }
 
     if let Ok(images) = state.store.list_images() {

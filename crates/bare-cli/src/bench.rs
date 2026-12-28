@@ -216,6 +216,7 @@ pub async fn run(
     }
 
     let canonical_model = resolve_alias(&args.model).to_string();
+    let imported_model = format!("local/{}", args.model);
     let vm_rss_bytes = if using_bared {
         uds_json::<(), StatsResponse>(sock, Method::GET, "/v1/stats", None)
             .await
@@ -224,7 +225,7 @@ pub async fn run(
                 s.vms
                     .into_iter()
                     .find(|v| {
-                        (v.vm.image_ref == args.model || v.vm.image_ref == canonical_model)
+                        [&args.model, &canonical_model, &imported_model].contains(&&v.vm.image_ref)
                             && v.vm.status == VmStatus::Running
                     })
                     .map(|v| v.rss_bytes)

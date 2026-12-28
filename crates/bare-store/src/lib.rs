@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use bare_spec::{
     Descriptor, ImageManifest, ImageRecord, ImageRef, ImportRequest, Platform, VmConfig,
-    annotations, media_types, roles,
+    annotations, media_types, resolve_alias, roles,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -260,7 +260,22 @@ impl Store {
         Ok(out)
     }
 
+    /// Look up an installed image by reference or short alias.
+    ///
+    /// Aliases such as `qwen3:8b` name a runbare model, but `bare import --from-ollama qwen3:8b`
+    /// saves `local/qwen3:8b`. The runbare model wins if it is installed; otherwise the import is used.
     pub fn get_image(&self, reference: &str) -> Result<Option<ImageRecord>> {
+        if let Some(rec) = self.find_image(reference)? {
+            return Ok(Some(rec));
+        }
+        let name = reference.trim();
+        if resolve_alias(name) == name || name.contains('/') {
+            return Ok(None);
+        }
+        self.find_image(&format!("local/{name}"))
+    }
+
+    fn find_image(&self, reference: &str) -> Result<Option<ImageRecord>> {
         let canonical = ImageRef::parse(reference)
             .map(|r| r.canonical())
             .unwrap_or_else(|_| reference.to_string());
@@ -277,13 +292,13 @@ impl Store {
     }
 
     pub fn delete_image(&self, reference: &str) -> Result<bool> {
-        let canonical = ImageRef::parse(reference)
-            .map(|r| r.canonical())
-            .unwrap_or_else(|_| reference.to_string());
+        let Some(rec) = self.get_image(reference)? else {
+            return Ok(false);
+        };
         let conn = self.db.lock().unwrap();
         let changed = conn.execute(
-            "DELETE FROM images WHERE reference = ?1 OR reference = ?2",
-            params![reference, canonical],
+            "DELETE FROM images WHERE reference = ?1",
+            params![rec.reference],
         )?;
         Ok(changed > 0)
     }
@@ -480,6 +495,43 @@ mod tests {
         let (_, manifest, cfg) = store.load_manifest_and_config("local/qwen3-test:q4m3").unwrap();
         assert_eq!(manifest.layers.len(), 2);
         assert_eq!(cfg.model_arch, "qwen3");
+    }
+
+    #[test]
+    fn alias_falls_back_to_imported_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let weights = dir.path().join("model.gguf");
+        File::create(&weights).unwrap().write_all(b"GGUFWEIGHTS").unwrap();
+        let import = |reference: &str| {
+            store
+                .import_local(&ImportRequest {
+                    reference: reference.into(),
+                    kernel_path: None,
+                    weights_path: weights.clone(),
+                    speculator_path: None,
+                    ple_path: None,
+                    tokenizer_path: None,
+                    config: VmConfig::default(),
+                })
+                .unwrap()
+        };
+        let found = |name: &str| store.get_image(name).unwrap().map(|r| r.reference);
+
+        // Nothing installed, and a different tag must not match.
+        import("local/qwen3:14b");
+        assert_eq!(found("qwen3:8b"), None);
+        assert!(!store.delete_image("qwen3:8b").unwrap());
+
+        // Only the Ollama import is installed.
+        import("local/qwen3:8b");
+        assert_eq!(found("qwen3:8b").as_deref(), Some("local/qwen3:8b"));
+
+        // The runbare model wins once it is installed, and deleting it leaves the import.
+        import("hf://tlpinney/runbare-qwen3-8b");
+        assert_eq!(found("qwen3:8b").as_deref(), Some("hf://tlpinney/runbare-qwen3-8b"));
+        assert!(store.delete_image("qwen3:8b").unwrap());
+        assert_eq!(found("qwen3:8b").as_deref(), Some("local/qwen3:8b"));
     }
 
     #[test]
