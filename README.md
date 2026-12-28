@@ -4,9 +4,9 @@
   <img src="docs/logo.svg" alt="runbare logo" width="44" height="44" />
 </p>
 
-**One tiny binary. Full hardware speed.**
+**The bare essentials for local AI.**
 
-An open-source Rust runtime (`bare` CLI + `bared` scale-to-zero daemon) and pluggable native CUDA/Metal engines for running local and datacenter AI models on **Apple Silicon** and **NVIDIA GPUs** — with drop-in **OpenAI**, **Ollama**, and **Anthropic** API compatibility.
+A small, open-source model server for **Macs** and **NVIDIA GPUs**. It loads a model when you call it, frees the memory when you're done, and works with **OpenAI**, **Ollama**, and **Anthropic** clients.
 
 - **Website:** [runbare.dev](https://runbare.dev)
 
