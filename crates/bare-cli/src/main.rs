@@ -825,7 +825,14 @@ async fn main() -> Result<()> {
             if let Some(tmp) = temp_packed {
                 let _ = std::fs::remove_file(tmp);
             }
-            let rec = res?;
+            // This process could read the file, so the server failing to open it means it lacks access.
+            let rec = res.map_err(|e| {
+                if is_ollama && e.to_string().contains("failed to open") {
+                    e.context(format!("the runbare server can't read Ollama's files. {}", ollama_import::ACCESS_HINT))
+                } else {
+                    e
+                }
+            })?;
             println!(
                 "imported {} ({}, {}, {})",
                 rec.reference,

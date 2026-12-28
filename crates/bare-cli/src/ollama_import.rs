@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,15 +26,26 @@ pub struct OllamaModelBlob {
     pub default_ref: String,
 }
 
-/// Returns the root Ollama models directory (`$OLLAMA_MODELS` or `~/.ollama/models`).
-pub fn ollama_models_dir() -> Result<PathBuf> {
+/// Where Ollama's Linux installer keeps models: its service runs as a separate `ollama` user.
+const LINUX_SERVICE_MODELS: &str = "/usr/share/ollama/.ollama/models";
+
+/// Shown when Ollama's files exist but can't be read.
+pub const ACCESS_HINT: &str = "Ollama's models belong to the `ollama` group. Run `sudo usermod -aG ollama $USER`, then reboot so the runbare server gets access too";
+
+/// Returns the directories to search for Ollama models: `$OLLAMA_MODELS` if set, otherwise
+/// `~/.ollama/models` and, on Linux, the Ollama service's own directory.
+fn ollama_model_dirs() -> Result<Vec<PathBuf>> {
     if let Ok(dir) = std::env::var("OLLAMA_MODELS")
         && !dir.trim().is_empty()
     {
-        return Ok(PathBuf::from(dir.trim()));
+        return Ok(vec![PathBuf::from(dir.trim())]);
     }
     let home = std::env::var("HOME").context("HOME environment variable is not set")?;
-    Ok(PathBuf::from(home).join(".ollama").join("models"))
+    let mut dirs = vec![PathBuf::from(home).join(".ollama").join("models")];
+    if cfg!(target_os = "linux") {
+        dirs.push(PathBuf::from(LINUX_SERVICE_MODELS));
+    }
+    Ok(dirs)
 }
 
 /// Parses an Ollama model reference (e.g. `qwen3:4b`, `user/model:tag`, `hf.co/org/repo:Q4_K_M`)
@@ -74,21 +85,37 @@ pub fn parse_ollama_ref(raw: &str) -> Result<(String, String, String, String)> {
 
 /// Resolves a locally pulled Ollama model to its GGUF blob path on disk.
 pub fn resolve_ollama_gguf(model: &str) -> Result<OllamaModelBlob> {
-    let root = ollama_models_dir()?;
-    let (registry, namespace, name, tag) = parse_ollama_ref(model)?;
-    let manifest_path = root
-        .join("manifests")
-        .join(&registry)
-        .join(&namespace)
-        .join(&name)
-        .join(&tag);
+    resolve_in(&ollama_model_dirs()?, model)
+}
 
-    let raw = std::fs::read_to_string(&manifest_path).with_context(|| {
-        format!(
-            "Ollama model '{model}' not found at {} (run `ollama pull {model}` first)",
-            manifest_path.display()
-        )
-    })?;
+fn resolve_in(dirs: &[PathBuf], model: &str) -> Result<OllamaModelBlob> {
+    let (registry, namespace, name, tag) = parse_ollama_ref(model)?;
+    let mut found = None;
+    for root in dirs {
+        let path = root
+            .join("manifests")
+            .join(&registry)
+            .join(&namespace)
+            .join(&name)
+            .join(&tag);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                found = Some((root, path, raw));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                bail!("can't read {}. {ACCESS_HINT}", root.display());
+            }
+            Err(_) => {}
+        }
+    }
+    let Some((root, manifest_path, raw)) = found else {
+        let searched: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        bail!(
+            "Ollama model '{model}' not found in {} (run `ollama pull {model}` first)",
+            searched.join(" or ")
+        );
+    };
     let manifest: OllamaManifest = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse Ollama manifest {}", manifest_path.display()))?;
 
@@ -289,6 +316,41 @@ pub fn repack_gguf_to_mmap(shim: &Path, gguf: &Path, quant: &str, out: &Path) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn add_model(root: &Path, blob: &str) {
+        let manifest = root.join("manifests/registry.ollama.ai/library/qwen3/8b");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("blobs")).unwrap();
+        std::fs::write(root.join("blobs").join(format!("sha256-{blob}")), b"GGUF").unwrap();
+        std::fs::write(
+            manifest,
+            format!(
+                r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{blob}","size":4}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn searches_every_models_dir_in_order() {
+        let tmp = std::env::temp_dir().join(format!("runbare-ollama-dirs-{}", std::process::id()));
+        let (home, service) = (tmp.join("home"), tmp.join("service"));
+        let dirs = [home.clone(), service.clone()];
+
+        let err = resolve_in(&dirs, "qwen3:8b").unwrap_err().to_string();
+        assert!(err.contains("home") && err.contains("service"), "{err}");
+
+        add_model(&service, "bbb");
+        let found = resolve_in(&dirs, "qwen3:8b").unwrap();
+        assert_eq!(found.gguf_path, service.join("blobs/sha256-bbb"));
+        assert_eq!(found.default_ref, "local/qwen3:8b");
+
+        add_model(&home, "aaa");
+        let found = resolve_in(&dirs, "qwen3:8b").unwrap();
+        assert_eq!(found.gguf_path, home.join("blobs/sha256-aaa"));
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     #[test]
     fn parses_ollama_refs() {
