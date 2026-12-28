@@ -155,6 +155,11 @@ pub async fn resolve_model_for_proxy(
         if images.iter().any(|i| i.reference == trimmed) {
             return trimmed.to_string();
         }
+        // 1a. Short name of an Ollama import (`qwen3:8b` -> `local/qwen3:8b`), even if other
+        //     installed models contain the same text.
+        if let Ok(Some(rec)) = state.store.get_image(trimmed) {
+            return rec.reference;
+        }
         // 1b. Exact image name match before `:tag` (e.g. `qwen4-35b-a3b` -> `local/qwen4-35b-a3b:...`)
         let lower = trimmed.to_ascii_lowercase();
         let exact_name_matches: Vec<&str> = images

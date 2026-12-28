@@ -123,7 +123,7 @@ async fn collect_report(sock: &Path, fixes_applied: Vec<String>) -> DoctorReport
 
     // Expected shims for this OS
     let expected_shims: &[&str] = if cfg!(target_os = "macos") {
-        &["bare-shim-hvf", "bare-shim-inkling2"]
+        &["bare-shim-hvf", "bare-shim-gguf"]
     } else {
         &["bare-shim-kvm"]
     };
@@ -604,7 +604,7 @@ fn find_stray_binaries_in_path() -> Vec<PathBuf> {
     const RUNTIME_BINS: &[&str] = &[
         "bared",
         "bare-shim-hvf",
-        "bare-shim-inkling2",
+        "bare-shim-gguf",
         "bare-shim-kvm",
     ];
     let mut found = Vec::new();
