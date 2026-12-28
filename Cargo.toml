@@ -15,7 +15,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tlpinney/runbare"
 homepage = "https://runbare.dev"
-keywords = ["llm", "inference", "metal", "kvm", "microvm"]
+keywords = ["llm", "inference", "metal", "cuda", "ollama"]
 categories = ["command-line-utilities", "science"]
 
 [workspace.dependencies]

@@ -63,14 +63,13 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Maintainer: Travis Pinney <travis@runbare.dev>
+Maintainer: Travis Pinney <travis.pinney@gmail.com>
 Homepage: https://runbare.dev
 Depends: libc6
-Description: Bare-metal AI micro-VM runtime and GPU scheduler
- runbare (bare CLI + bared daemon) runs bare-metal LLM micro-VMs with
- an OpenAI-compatible HTTP proxy, scale-to-zero idle eviction, 3-mode
- priority scheduling (benchmark > streaming > batch), and exclusive
- GPU leases for fine-tuning and off-peak benchmarking.
+Description: Small, open-source model server for NVIDIA GPUs
+ runbare loads a model when you call it, frees the memory when you're done,
+ and works with OpenAI, Ollama, and Anthropic clients. The CUDA engine is
+ built separately from source: https://github.com/tlpinney/runbare
 EOF
 
 # postinst: create dedicated bared system user (with kvm/video/render groups),
@@ -88,7 +87,7 @@ if [ "$1" = "configure" ]; then
       --home-dir /var/lib/runbare \
       --no-create-home \
       --shell /usr/sbin/nologin \
-      --comment "runbare micro-VM daemon" \
+      --comment "runbare model server" \
       bared >/dev/null 2>&1 || true
   fi
   # Grant hardware access for KVM micro-VMs and NVIDIA/DRM GPUs where groups exist

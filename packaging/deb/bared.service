@@ -1,5 +1,5 @@
 [Unit]
-Description=runbare bare-metal AI micro-VM daemon (bared)
+Description=runbare model server (bared)
 Documentation=https://github.com/tlpinney/runbare
 After=network-online.target tailscaled.service
 Wants=network-online.target

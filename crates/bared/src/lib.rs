@@ -63,7 +63,7 @@ impl DaemonMode {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "bared", about = "Bare-metal LLM micro-VM daemon (https://github.com/tlpinney/runbare)")]
+#[command(name = "bared", about = "The runbare model server (https://github.com/tlpinney/runbare)")]
 struct Args {
     /// Data directory for CAS blobs, SQLite DB, and run bundles (default: ~/.bared)
     #[arg(long)]

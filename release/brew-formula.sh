@@ -29,10 +29,15 @@ base="https://github.com/$repo/releases/download/$tag"
 
 cat > "$tap/Formula/runbare.rb" <<RUBY
 class Runbare < Formula
-  desc "Bare-metal LLM micro-VM runtime for Apple Silicon (Metal/HVF) and Linux (/dev/kvm)"
+  desc "Small, open-source model server for Macs and NVIDIA GPUs"
   homepage "https://github.com/$repo"
   version "$version"
   license any_of: ["MIT", "Apache-2.0"]
+
+  livecheck do
+    url :stable
+    strategy :github_latest
+  end
 
   # On macOS (Apple Silicon), all binaries are signed with the maintainer's Developer ID
   # and notarized by Apple. SHA-256s match the release's maintainer-signed SHA256SUMS.
@@ -52,11 +57,6 @@ class Runbare < Formula
       url "$base/runbare-linux-amd64.tar.gz"
       sha256 "$linux_x86"
     end
-  end
-
-  livecheck do
-    url :stable
-    strategy :github_latest
   end
 
   def install

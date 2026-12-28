@@ -394,7 +394,7 @@ async fn install(
 
     let content = format!(
         r#"[Unit]
-Description=bared — Bare-metal LLM micro-VM daemon (https://github.com/tlpinney/runbare)
+Description=runbare model server (bared)
 After=network-online.target
 
 [Service]

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use tokio::net::UnixStream;
 
 #[derive(Debug, Parser)]
-#[command(name = "bare", version, about = "CLI for bared — bare-metal LLM micro-VMs (https://github.com/tlpinney/runbare)")]
+#[command(name = "bare", version, about = "The bare essentials for local AI (https://github.com/tlpinney/runbare)")]
 struct Cli {
     /// Path to bared Unix socket (default: ~/.bared/bared.sock)
     #[arg(long, global = true)]
@@ -39,7 +39,7 @@ enum Commands {
     /// Show bared daemon status and platform info
     Info,
 
-    /// Pull a bare-metal VM image from Hugging Face (hf://...) or an OCI registry (oci://...)
+    /// Pull a model from Hugging Face (hf://...) or an OCI registry (oci://...)
     Pull {
         /// Image reference, e.g. hf://Qwen/Qwen3-4B-GGUF:Q8_0 or oci://ghcr.io/runbare/qwen3:q4m3
         reference: String,
@@ -129,7 +129,7 @@ enum Commands {
     /// Remove an image from local metadata
     Rmi { reference: String },
 
-    /// Run a bare-metal LLM micro-VM from an image
+    /// Load a model
     Run {
         /// Image reference
         reference: String,
@@ -184,10 +184,10 @@ enum Commands {
         tail: Option<usize>,
     },
 
-    /// Stream a chat prompt (or interactive REPL) against a bare-metal micro-VM
+    /// Stream a chat prompt (or interactive REPL) against a model
     Chat(chat::ChatArgs),
 
-    /// Live TUI dashboard for running bare-metal micro-VMs (btop-style)
+    /// Live dashboard of running models (btop-style)
     Top(top::TopArgs),
 
     /// Run a reproducible TTFT, decode, and prefill benchmark
