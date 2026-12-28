@@ -22,6 +22,13 @@ curl -fsSL https://runbare.dev/install.sh | sh
 brew install tlpinney/tap/runbare
 ```
 
+On Ubuntu and DGX Spark, use the `.deb` if you have sudo. It runs the server as a system service that starts at boot, so you can skip step 2:
+
+```bash
+curl -fLo runbare.deb "https://github.com/tlpinney/runbare/releases/download/v0.1.21/runbare_0.1.21_$(dpkg --print-architecture).deb"
+sudo dpkg -i runbare.deb
+```
+
 The Mac download includes the engines. On Linux with an NVIDIA GPU, also build the CUDA engine (needs the CUDA toolkit):
 
 ```bash
@@ -29,12 +36,16 @@ git clone https://github.com/tlpinney/runbare.git
 make -C runbare/engines/gguf_cuda install CUDA_ARCH="-arch=sm_120"   # sm_121 for DGX Spark, sm_90 for H100
 ```
 
+`sm_120` needs CUDA toolkit 12.8 or newer from NVIDIA. The CUDA packages in Ubuntu 24.04 (12.0) and 26.04 (12.4) are too old.
+
 ### 2. Start the server
 
 ```bash
 bare service install
 bare service status
 ```
+
+On a remote Linux machine, also run `sudo loginctl enable-linger $USER` so the server keeps running after you log out.
 
 ### 3. Chat with a model
 
