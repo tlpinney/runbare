@@ -82,7 +82,7 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
-            os: macos-15
+            os: ${{ vars.MAC_RUNNER || 'macos-15' }} # see release/backup-mac.sh
             bins: "bare bared"
           - target: linux-amd64
             os: ubuntu-24.04

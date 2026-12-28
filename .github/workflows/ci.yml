@@ -21,7 +21,7 @@ jobs:
             os: ubuntu-24.04-arm
             expected_platform: linux/arm64/kvm
           - name: macos-arm64
-            os: macos-15
+            os: ${{ vars.MAC_RUNNER || 'macos-15' }} # see release/backup-mac.sh
             expected_platform: darwin/arm64/hvf-metal
 
     steps:

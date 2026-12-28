@@ -16,7 +16,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Host info ==="
-uname -a
+uname -srm
 if [[ -e /dev/kvm ]]; then
   echo "/dev/kvm present: $(ls -la /dev/kvm)"
 else
