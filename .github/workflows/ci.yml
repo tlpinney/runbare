@@ -47,6 +47,9 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace
 
+      - name: Test CUDA engine request handling (no GPU needed)
+        run: make -C engines/gguf_cuda test
+
       - name: Run E2E daemon + CLI + scale-to-zero VM shim test
         run: |
           chmod +x scripts/ci_e2e.sh
