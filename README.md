@@ -25,7 +25,7 @@ brew install tlpinney/tap/runbare
 On Ubuntu and DGX Spark, use the `.deb` if you have sudo. It runs the server as a system service that starts at boot, so you can skip step 2:
 
 ```bash
-curl -fLo runbare.deb "https://github.com/tlpinney/runbare/releases/download/v0.1.21/runbare_0.1.21_$(dpkg --print-architecture).deb"
+curl -fLo runbare.deb "https://github.com/tlpinney/runbare/releases/download/v0.1.22/runbare_0.1.22_$(dpkg --print-architecture).deb"
 sudo dpkg -i runbare.deb
 ```
 
