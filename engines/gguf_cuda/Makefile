@@ -11,11 +11,19 @@ $(BIN): gguf_cuda.cu chat_request.h
 	@mkdir -p $(BUILD_DIR)
 	$(NVCC) -O3 -std=c++17 $(CUDA_ARCH) gguf_cuda.cu -o $(BIN)
 
+# The .deb's server runs as its own user and can't read your home folder, so the engine goes in a
+# system folder when that package is installed.
+ifneq ($(wildcard /usr/bin/bared),)
+INSTALL_DIR ?= /usr/lib/runbare/shims
+SUDO        ?= $(shell [ "$$(id -u)" = 0 ] || echo sudo)
+else
+INSTALL_DIR ?= $(HOME)/.local/libexec/runbare
+endif
+
 install: $(BIN)
-	@mkdir -p $(HOME)/.local/libexec/runbare
-	cp $(BIN) $(HOME)/.local/libexec/runbare/bare-shim-gguf
-	strip $(HOME)/.local/libexec/runbare/bare-shim-gguf
-	@echo "Installed bare-shim-gguf to $(HOME)/.local/libexec/runbare/bare-shim-gguf"
+	$(SUDO) mkdir -p $(INSTALL_DIR)
+	$(SUDO) install -s -m 0755 $(BIN) $(INSTALL_DIR)/bare-shim-gguf
+	@echo "Installed bare-shim-gguf to $(INSTALL_DIR)/bare-shim-gguf"
 
 # Request parsing and text handling only. Needs a C++ compiler, not CUDA.
 test:

@@ -353,6 +353,19 @@ enum LeaseAction {
     },
 }
 
+/// Control socket of the server installed by the .deb.
+const SYSTEM_SOCKET: &str = "/run/runbare/bared.sock";
+
+/// Picks your own server if it's running, then the system one. A stopped server can leave its socket
+/// file behind, so a file alone doesn't count as running.
+fn choose_socket(user: PathBuf, system: PathBuf) -> PathBuf {
+    let running = |p: &Path| std::os::unix::net::UnixStream::connect(p).is_ok();
+    if !running(&user) && (running(&system) || (!user.exists() && system.exists())) {
+        return system;
+    }
+    user
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -362,15 +375,10 @@ async fn main() -> Result<()> {
         {
             return PathBuf::from(env_sock);
         }
-        let user_sock = Store::default_root().join("bared.sock");
-        if user_sock.exists() {
-            return user_sock;
-        }
-        let sys_sock = PathBuf::from("/run/runbare/bared.sock");
-        if sys_sock.exists() {
-            return sys_sock;
-        }
-        user_sock
+        choose_socket(
+            Store::default_root().join("bared.sock"),
+            PathBuf::from(SYSTEM_SOCKET),
+        )
     });
 
     match cli.command {
@@ -828,7 +836,12 @@ async fn main() -> Result<()> {
             // This process could read the file, so the server failing to open it means it lacks access.
             let rec = res.map_err(|e| {
                 if is_ollama && e.to_string().contains("failed to open") {
-                    e.context(format!("the runbare server can't read Ollama's files. {}", ollama_import::ACCESS_HINT))
+                    let hint = if sock == Path::new(SYSTEM_SOCKET) {
+                        ollama_import::SYSTEM_SERVER_ACCESS_HINT
+                    } else {
+                        ollama_import::ACCESS_HINT
+                    };
+                    e.context(format!("the runbare server can't read Ollama's files. {hint}"))
                 } else {
                     e
                 }
@@ -1675,6 +1688,28 @@ fn local_minutes_since_midnight() -> u32 {
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    #[test]
+    fn socket_choice_ignores_a_stopped_servers_leftover() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("rb-sock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (user, system) = (dir.join("u"), dir.join("s"));
+        let choose = || choose_socket(user.clone(), system.clone());
+
+        assert_eq!(choose(), user); // neither exists
+        let system_server = UnixListener::bind(&system).unwrap();
+        assert_eq!(choose(), system);
+        let user_server = UnixListener::bind(&user).unwrap();
+        assert_eq!(choose(), user); // both running
+        drop(user_server);
+        assert!(user.exists());
+        assert_eq!(choose(), system); // yours stopped, its file is still there
+        drop(system_server);
+        assert_eq!(choose(), user); // both stopped
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_durations() {

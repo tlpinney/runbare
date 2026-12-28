@@ -32,6 +32,9 @@ const LINUX_SERVICE_MODELS: &str = "/usr/share/ollama/.ollama/models";
 /// Shown when Ollama's files exist but can't be read.
 pub const ACCESS_HINT: &str = "Ollama's models belong to the `ollama` group. Run `sudo usermod -aG ollama $USER`, then reboot so the runbare server gets access too";
 
+/// The same for the .deb's server, which runs as the `bared` user.
+pub const SYSTEM_SERVER_ACCESS_HINT: &str = "Run `sudo usermod -aG ollama bared && sudo systemctl restart bared`, then import again";
+
 /// Returns the directories to search for Ollama models: `$OLLAMA_MODELS` if set, otherwise
 /// `~/.ollama/models` and, on Linux, the Ollama service's own directory.
 fn ollama_model_dirs() -> Result<Vec<PathBuf>> {
