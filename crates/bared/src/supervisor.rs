@@ -366,6 +366,12 @@ impl ShimSupervisor {
         {
             return Ok(p.clone());
         }
+        // The platform's default engine can't run GGUF models, so don't fall back to it.
+        if plugin_candidate.as_deref() == Some("bare-shim-gguf") {
+            bail!(
+                "the GGUF engine (bare-shim-gguf) isn't installed. On Linux, build it from source: https://github.com/tlpinney/runbare/tree/main/engines/gguf_cuda"
+            );
+        }
         let name = platform.default_shim_name();
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()

@@ -31,6 +31,7 @@ mkdir -p \
   "$STAGE/DEBIAN" \
   "$STAGE/usr/bin" \
   "$STAGE/usr/lib/systemd/system" \
+  "$STAGE/usr/lib/runbare/shims" \
   "$STAGE/etc/default" \
   "$OUT_DIR"
 
@@ -90,8 +91,9 @@ if [ "$1" = "configure" ]; then
       --comment "runbare model server" \
       bared >/dev/null 2>&1 || true
   fi
-  # Grant hardware access for KVM micro-VMs and NVIDIA/DRM GPUs where groups exist
-  for grp in kvm video render; do
+  # Where these groups exist, grant access to KVM, NVIDIA/DRM GPUs, and models
+  # downloaded by Ollama's service (for `bare import --from-ollama`)
+  for grp in kvm video render ollama; do
     if getent group "$grp" >/dev/null 2>&1; then
       usermod -aG "$grp" bared >/dev/null 2>&1 || true
     fi

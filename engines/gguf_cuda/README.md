@@ -17,6 +17,8 @@ make install
 
 Pass `CUDA_ARCH="-arch=sm_121"` (or `sm_89`, `sm_90`, `sm_120`) to target a specific GPU architecture.
 
+`make install` puts the engine in `~/.local/libexec/runbare`. If you installed runbare from the `.deb`, it uses `/usr/lib/runbare/shims` instead and may ask for your password, because that package's server runs as its own user.
+
 ## Standalone Quick Test
 
 ```bash
