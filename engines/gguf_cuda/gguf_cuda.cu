@@ -29,6 +29,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "chat_request.h"
+
 #define CUDA_CHECK(call)                                                      \
     do {                                                                      \
         cudaError_t err = (call);                                             \
@@ -978,21 +980,6 @@ struct CudaGGUFEngine {
 // ----------------------------------------------------------------------------
 // 5. Minimal Loopback OpenAI HTTP/SSE Server (for `bared`)
 // ----------------------------------------------------------------------------
-static std::string jsonEscape(const std::string& s) {
-    std::string out = "\"";
-    for (char c : s) {
-        if (c == '"') out += "\\\"";
-        else if (c == '\\') out += "\\\\";
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else if (c == '\t') out += "\\t";
-        else if ((unsigned char)c < 0x20) { char u[8]; snprintf(u, sizeof(u), "\\u%04x", c); out += u; }
-        else out.push_back(c);
-    }
-    out.push_back('"');
-    return out;
-}
-
 static bool sendAll(int fd, const std::string& data) {
     size_t sent = 0;
     while (sent < data.size()) {
@@ -1001,150 +988,6 @@ static bool sendAll(int fd, const std::string& data) {
         sent += (size_t)n;
     }
     return true;
-}
-
-// Just enough JSON to read a chat request. Keys can come in any order: `bared` sends them sorted, so
-// "content" arrives before "role".
-struct Json {
-    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
-    bool boolean = false;
-    double number = 0.0;
-    std::string str;
-    std::vector<Json> items;
-    std::vector<std::pair<std::string, Json>> fields;
-
-    const Json* get(const char* key) const {
-        for (auto& f : fields) if (f.first == key) return &f.second;
-        return nullptr;
-    }
-};
-
-struct JsonParser {
-    const std::string& s;
-    size_t i = 0;
-
-    void ws() { while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++; }
-    bool eat(char c) { ws(); if (i < s.size() && s[i] == c) { i++; return true; } return false; }
-    bool word(const char* w) { size_t n = strlen(w); if (s.compare(i, n, w) != 0) return false; i += n; return true; }
-
-    bool hex4(uint32_t& v) {
-        if (i + 4 > s.size()) return false;
-        v = 0;
-        for (int k = 0; k < 4; ++k) {
-            char c = s[i++];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= c - '0';
-            else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
-            else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
-            else return false;
-        }
-        return true;
-    }
-
-    bool string(std::string& out) {
-        if (!eat('"')) return false;
-        while (i < s.size()) {
-            char c = s[i++];
-            if (c == '"') return true;
-            if (c != '\\') { out.push_back(c); continue; }
-            if (i >= s.size()) return false;
-            c = s[i++];
-            switch (c) {
-                case '"': case '\\': case '/': out.push_back(c); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u': {
-                    uint32_t cp, lo;
-                    if (!hex4(cp)) return false;
-                    if (cp >= 0xD800 && cp < 0xDC00) {
-                        if (!word("\\u") || !hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    }
-                    if (cp < 0x80) out.push_back((char)cp);
-                    else if (cp < 0x800) { out.push_back((char)(0xC0 | (cp >> 6))); out.push_back((char)(0x80 | (cp & 0x3F))); }
-                    else {
-                        if (cp < 0x10000) out.push_back((char)(0xE0 | (cp >> 12)));
-                        else { out.push_back((char)(0xF0 | (cp >> 18))); out.push_back((char)(0x80 | ((cp >> 12) & 0x3F))); }
-                        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                        out.push_back((char)(0x80 | (cp & 0x3F)));
-                    }
-                    break;
-                }
-                default: return false;
-            }
-        }
-        return false;
-    }
-
-    bool value(Json& v, int depth = 0) {
-        if (depth > 64) return false;
-        ws();
-        if (i >= s.size()) return false;
-        if (s[i] == '"') { v.type = Json::String; return string(v.str); }
-        if (s[i] == '{') {
-            v.type = Json::Object; i++;
-            if (eat('}')) return true;
-            do {
-                std::pair<std::string, Json> f;
-                ws();
-                if (!string(f.first) || !eat(':') || !value(f.second, depth + 1)) return false;
-                v.fields.push_back(std::move(f));
-            } while (eat(','));
-            return eat('}');
-        }
-        if (s[i] == '[') {
-            v.type = Json::Array; i++;
-            if (eat(']')) return true;
-            do {
-                v.items.emplace_back();
-                if (!value(v.items.back(), depth + 1)) return false;
-            } while (eat(','));
-            return eat(']');
-        }
-        if (word("true")) { v.type = Json::Bool; v.boolean = true; return true; }
-        if (word("false")) { v.type = Json::Bool; return true; }
-        if (word("null")) return true;
-        char* end = nullptr;
-        v.number = std::strtod(s.c_str() + i, &end);
-        if (end == s.c_str() + i) return false;
-        v.type = Json::Number;
-        i = (size_t)(end - s.c_str());
-        return true;
-    }
-
-    bool parse(Json& v) { if (!value(v)) return false; ws(); return i == s.size(); }
-};
-
-// `content` is a string, or a list of parts such as {"type":"text","text":"..."}.
-static std::vector<std::pair<std::string, std::string>> chatMessages(const Json& req) {
-    std::vector<std::pair<std::string, std::string>> msgs;
-    const Json* list = req.get("messages");
-    if (!list) return msgs;
-    for (auto& m : list->items) {
-        const Json* role = m.get("role");
-        const Json* content = m.get("content");
-        if (!role || role->type != Json::String) continue;
-        std::string text;
-        if (content && content->type == Json::String) text = content->str;
-        else if (content) for (auto& part : content->items) if (const Json* t = part.get("text")) text += t->str;
-        msgs.push_back({role->str, text});
-    }
-    return msgs;
-}
-
-// Length of the longest prefix of `s` that doesn't end partway through a UTF-8 character.
-static size_t completeUtf8(const std::string& s) {
-    size_t n = s.size();
-    for (size_t back = 1; back <= 3 && back <= n; ++back) {
-        unsigned char c = (unsigned char)s[n - back];
-        if ((c & 0xC0) == 0x80) continue;
-        size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-        return need > back ? n - back : n;
-    }
-    return n;
 }
 
 static void runServer(CudaGGUFEngine& engine, const std::string& host, uint16_t port, const std::string& modelId) {
@@ -1194,41 +1037,32 @@ static void runServer(CudaGGUFEngine& engine, const std::string& host, uint16_t 
             std::string b = "{\"object\":\"list\",\"data\":[{\"id\":" + jsonEscape(modelId) + ",\"object\":\"model\",\"owned_by\":\"runbare\"}]}";
             sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(b.size()) + "\r\nConnection: close\r\n\r\n" + b);
         } else if (firstLine.find(" /v1/chat/completions ") != std::string::npos) {
-            Json req;
-            std::vector<std::pair<std::string, std::string>> msgs;
-            if (JsonParser{body}.parse(req)) msgs = chatMessages(req);
-            if (msgs.empty()) {
-                std::string b = "{\"error\":{\"message\":\"request needs valid JSON with at least one message\",\"type\":\"invalid_request_error\"}}";
+            ChatRequest chat;
+            std::string problem = parseChatRequest(body, chat);
+            if (!problem.empty()) {
+                std::string b = "{\"error\":{\"message\":" + jsonEscape(problem) + ",\"type\":\"invalid_request_error\"}}";
                 sendAll(client, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(b.size()) + "\r\nConnection: close\r\n\r\n" + b);
                 close(client);
                 continue;
             }
-            const Json* js = req.get("stream");
-            const Json* jm = req.get("max_tokens");
-            if (!jm || jm->type != Json::Number) jm = req.get("max_completion_tokens");
-            const Json* jt = req.get("temperature");
-            bool stream = js && js->boolean;
-            int maxTok = jm && jm->type == Json::Number ? (int)std::min(std::max(jm->number, 1.0), 1e9) : 512;
-            float temp = jt ? (float)jt->number : 0.0f;
-            auto promptIds = engine.gguf.formatChat(msgs);
+            auto promptIds = engine.gguf.formatChat(chat.messages);
+            Utf8Stream utf8;
 
-            if (stream) {
+            if (chat.stream) {
                 sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-                std::string pending; // a character can span tokens; hold it until it's whole
-                auto stats = engine.generate(promptIds, maxTok, temp, [&](const std::string& token) {
-                    pending += token;
-                    size_t n = completeUtf8(pending);
-                    if (n == 0) return true;
-                    std::string piece = pending.substr(0, n);
-                    pending.erase(0, n);
-                    std::string chunk = "data: {\"id\":\"chatcmpl-cuda\",\"object\":\"chat.completion.chunk\",\"model\":" + jsonEscape(modelId) + ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + jsonEscape(piece) + "},\"finish_reason\":null}]}\n\n";
+                auto sendText = [&](const std::string& text) {
+                    if (text.empty()) return true;
+                    std::string chunk = "data: {\"id\":\"chatcmpl-cuda\",\"object\":\"chat.completion.chunk\",\"model\":" + jsonEscape(modelId) + ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + jsonEscape(text) + "},\"finish_reason\":null}]}\n\n";
                     return sendAll(client, chunk);
-                });
+                };
+                auto stats = engine.generate(promptIds, chat.maxTokens, chat.temperature, [&](const std::string& token) { return sendText(utf8.feed(token)); });
+                sendText(utf8.finish());
                 std::string done = "data: {\"id\":\"chatcmpl-cuda\",\"object\":\"chat.completion.chunk\",\"model\":" + jsonEscape(modelId) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(stats.first) + ",\"completion_tokens\":" + std::to_string(stats.second) + ",\"total_tokens\":" + std::to_string(stats.first + stats.second) + "}}\n\ndata: [DONE]\n\n";
                 sendAll(client, done);
             } else {
                 std::string full;
-                auto stats = engine.generate(promptIds, maxTok, temp, [&](const std::string& piece) { full += piece; return true; });
+                auto stats = engine.generate(promptIds, chat.maxTokens, chat.temperature, [&](const std::string& token) { full += utf8.feed(token); return true; });
+                full += utf8.finish();
                 std::string b = "{\"id\":\"chatcmpl-cuda\",\"object\":\"chat.completion\",\"model\":" + jsonEscape(modelId) + ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" + jsonEscape(full) + "},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(stats.first) + ",\"completion_tokens\":" + std::to_string(stats.second) + ",\"total_tokens\":" + std::to_string(stats.first + stats.second) + "}}";
                 sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(b.size()) + "\r\nConnection: close\r\n\r\n" + b);
             }
